@@ -85,6 +85,11 @@ const DEFAULT_PRODUCTS = [
 ];
 
 const DEFAULT_SLOT_MIN = 30; // minutes per bookable slot
+// The shop opens before this, but online bookings only start here (10:30), so
+// the barbers have time to open and take walk-ins first. Slots keep their
+// usual :00/:30 times; the earlier ones are simply not offered. Can be
+// overridden with a "bookFrom" setting (minutes after midnight).
+const DEFAULT_BOOK_FROM_MIN = 10 * 60 + 30;
 const MAX_DAYS_AHEAD = 60; // how far in advance customers may book
 const MAX_UPCOMING_PER_PHONE = 3; // simple abuse guard
 
@@ -240,7 +245,10 @@ function slotsForDate(dateStr, cfg) {
   const [open, close] = hours;
   const step = cfg.slotMinutes;
   const out = [];
-  for (let t = open; t + step <= close; t += step) out.push(t);
+  const from = Number.isInteger(cfg.bookFrom) ? cfg.bookFrom : DEFAULT_BOOK_FROM_MIN;
+  for (let t = open; t + step <= close; t += step) {
+    if (t >= from) out.push(t);
+  }
   return out;
 }
 
@@ -819,6 +827,7 @@ export default {
         skinTypeServices,
         hours: settings.hours || DEFAULT_HOURS,
         slotMinutes: Number(settings.slotMinutes) || DEFAULT_SLOT_MIN,
+        bookFrom: Number.isInteger(settings.bookFrom) ? settings.bookFrom : DEFAULT_BOOK_FROM_MIN,
       };
     }
 
