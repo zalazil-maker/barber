@@ -448,8 +448,9 @@ async function sendMail(env, to, subject, lines, extraHeaders) {
 // confirmed straight away, exactly as before.
 //
 // Rules agreed with the shop:
-//   - cancelling through the link is free, up to the appointment time;
-//   - the customer may move the appointment once, up to 24 h before;
+//   - cancelling through the link is free up to 3 h before the appointment;
+//     a later cancellation is charged like a no-show, at the moment it's made;
+//   - the customer may move the appointment once, up to 3 h before;
 //   - no-show: half the service price charged on the saved card.
 const NOSHOW_SHARE = 0.5;
 
@@ -457,7 +458,8 @@ function noShowFeeCents(price) {
   return Math.round(Number(price) * 100 * NOSHOW_SHARE);
 }
 const CARD_HOLD_MIN = 35; // Stripe Checkout sessions last at least 30 min
-const RESCHEDULE_MIN_MINUTES = 24 * 60;
+const FREE_CANCEL_MIN_MINUTES = 3 * 60;
+const RESCHEDULE_MIN_MINUTES = 3 * 60;
 
 function eurosFromCents(cents) {
   return (Number(cents) / 100).toFixed(2).replace(".", ",") + " €";
@@ -958,9 +960,9 @@ export default {
       return [
         ``,
         `Carte enregistrée : aucun débit aujourd'hui, tout se règle au salon.`,
-        `En cas d'absence sans annulation, ${eurosFromCents(noShowFeeCents(row.price))} (50 % du prix) seront débités sur cette carte.`,
-        `Annulation gratuite en un clic jusqu'à l'heure du rendez-vous.`,
-        `Changement de créneau possible une fois, jusqu'à 24 h avant.`,
+        `Annulation gratuite en un clic jusqu'à 3 h avant le rendez-vous.`,
+        `En cas d'absence ou d'annulation moins de 3 h avant, ${eurosFromCents(noShowFeeCents(row.price))} (50 % du prix) seront débités sur cette carte.`,
+        `Changement de créneau possible une fois, jusqu'à 3 h avant.`,
       ];
     }
 
@@ -1051,6 +1053,31 @@ export default {
       }
     }
 
+    // Charges the no-show fee on the card saved at booking (absence, or a
+    // cancellation less than 3 h before). One charge per booking at most:
+    // Stripe's idempotency key makes a repeated call return the same payment.
+    async function chargeNoShow(row, reason) {
+      const when = `${String(row.slot_date).slice(0, 10)} à ${hhmm(Number(row.slot_min))}`;
+      const pi = await stripeApi(
+        env,
+        "POST",
+        "/payment_intents",
+        {
+          amount: noShowFeeCents(row.price),
+          currency: "eur",
+          customer: row.stripe_customer,
+          payment_method: row.stripe_payment_method,
+          off_session: "true",
+          confirm: "true",
+          description: `${reason === "late-cancel" ? "Annulation tardive" : "Absence"} au rendez-vous du ${when} — Luxury Barber`,
+          metadata: { booking_id: row.id, reason },
+        },
+        "noshow-" + row.id
+      );
+      const ok = pi.ok && pi.data.status === "succeeded";
+      return { ok, why: ok ? "" : (pi.data.error && pi.data.error.message) || pi.data.status || "refusé", when };
+    }
+
     async function bookingRow(id, tok) {
       const r = await q("select * from bookings where id = $1 and cancel_token = $2", [
         String(id || ""),
@@ -1083,6 +1110,8 @@ export default {
         rescheduled: moved,
         minutesLeft: mins,
         canCancel: live && mins > 0,
+        // Cancelling now would cost the no-show fee (card saved, under 3 h).
+        lateCancel: live && mins > 0 && mins < FREE_CANCEL_MIN_MINUTES && row.payment_status === "card",
         canReschedule: live && !moved && mins >= RESCHEDULE_MIN_MINUTES,
       };
     }
@@ -1388,7 +1417,7 @@ export default {
               },
               custom_text: {
                 submit: {
-                  message: `Aucun débit aujourd'hui. En cas d'absence sans annulation au rendez-vous du ${v.date} à ${hhmm(v.slot)}, Luxury Barber débitera ${fee} sur cette carte.`,
+                  message: `Aucun débit aujourd'hui. Annulation gratuite jusqu'à 3 h avant. En cas d'absence ou d'annulation moins de 3 h avant le rendez-vous du ${v.date} à ${hhmm(v.slot)}, Luxury Barber débitera ${fee} (50 % du prix) sur cette carte.`,
                 },
               },
             });
@@ -1508,8 +1537,22 @@ export default {
 
           const info = await bookingInfo(row);
           if (!info.canCancel) return json({ error: "Ce rendez-vous est déjà passé." }, 409);
-          await q("update bookings set status = 'cancelled', cancelled_at = now() where id = $1", [row.id]);
-          await forgetCard(row);
+          const fee = eurosFromCents(noShowFeeCents(row.price));
+          let charged = false;
+          let failed = false;
+          if (info.lateCancel) {
+            const ch = await chargeNoShow(row, "late-cancel");
+            charged = ch.ok;
+            failed = !ch.ok;
+          }
+          await q(
+            `update bookings set status = 'cancelled', cancelled_at = now(),
+                    payment_status = case when $2 then 'charged' when $3 then 'charge_failed' else payment_status end,
+                    noshow_at = case when $2 or $3 then now() else noshow_at end
+             where id = $1`,
+            [row.id, charged, failed]
+          );
+          if (!info.lateCancel) await forgetCard(row);
           const when = `${info.date} à ${info.time}`;
           await sendMail(env, env.SHOP_EMAIL, `RDV annulé — ${row.name} — ${when}`, [
             `Rendez-vous annulé par le client`,
@@ -1517,21 +1560,28 @@ export default {
             `Barbier : ${row.barber}`,
             `Quand   : ${when}`,
             `Client  : ${row.name} (${row.phone})`,
+            charged ? `Annulation moins de 3 h avant : ${fee} débités sur sa carte.` : ``,
+            failed ? `Annulation moins de 3 h avant : le débit de ${fee} a été refusé par la banque.` : ``,
           ]);
           if (row.email) {
             await sendMail(env, row.email, `Rendez-vous annulé — ${when}`, [
               `Bonjour ${row.name},`,
               ``,
-              `Votre rendez-vous du ${when} est bien annulé. Aucun montant ne sera débité.`,
+              `Votre rendez-vous du ${when} est bien annulé.`,
+              charged
+                ? `L'annulation ayant eu lieu moins de 3 h avant, ${fee} (50 % du prix) ont été débités sur votre carte, comme indiqué lors de la réservation.`
+                : info.lateCancel
+                  ? ``
+                  : `Aucun montant ne sera débité.`,
               ``,
               `À bientôt chez Luxury Barber — ${SITE}`,
             ]);
           }
-          return json({ ok: true });
+          return json({ ok: true, charged: charged ? noShowFeeCents(row.price) / 100 : 0 });
         }
 
         // Move a confirmed booking to another slot with the same barber,
-        // once, up to 24 h before.
+        // once, up to 3 h before.
         if (path === "/api/reschedule") {
           if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
           const body = await request.json();
@@ -1546,7 +1596,7 @@ export default {
               {
                 error: info.rescheduled
                   ? "Ce rendez-vous a déjà été déplacé une fois."
-                  : "Le créneau ne peut plus être changé moins de 24 h avant le rendez-vous.",
+                  : "Le créneau ne peut plus être changé moins de 3 h avant le rendez-vous.",
               },
               409
             );
@@ -2090,30 +2140,15 @@ export default {
             if (minutesUntil(row.slot_date, row.slot_min) > 0) {
               return json({ error: "Le rendez-vous n'a pas encore commencé." }, 409);
             }
-            const when = `${String(row.slot_date).slice(0, 10)} à ${hhmm(Number(row.slot_min))}`;
-            const pi = await stripeApi(
-              env,
-              "POST",
-              "/payment_intents",
-              {
-                amount: noShowFeeCents(row.price),
-                currency: "eur",
-                customer: row.stripe_customer,
-                payment_method: row.stripe_payment_method,
-                off_session: "true",
-                confirm: "true",
-                description: `Absence au rendez-vous du ${when} — Luxury Barber`,
-                metadata: { booking_id: row.id, reason: "no-show" },
-              },
-              "noshow-" + row.id
-            );
-            const charged = pi.ok && pi.data.status === "succeeded";
+            const ch = await chargeNoShow(row, "no-show");
+            const when = ch.when;
+            const charged = ch.ok;
             await q(
               `update bookings set status = $2, payment_status = $3, noshow_at = now() where id = $1`,
               [row.id, charged ? "noshow" : "confirmed", charged ? "charged" : "charge_failed"]
             );
             if (!charged) {
-              const why = (pi.data.error && pi.data.error.message) || pi.data.status || "refusé";
+              const why = ch.why;
               return json(
                 { error: `Le débit de ${eurosFromCents(noShowFeeCents(row.price))} a échoué (${why}). La banque du client demande peut-être une validation.` },
                 402

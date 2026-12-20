@@ -41,9 +41,10 @@ website booking asks the customer to **save a card** on a Stripe Checkout page
 ("setup" mode). **Nothing is charged** at booking; the slot is held for 35 min
 while they do it, and the booking is confirmed once the card is saved.
 
-- Cancelling through the email link is free, up to the appointment time; the
-  saved card is then removed from Stripe.
-- The customer may move the appointment **once**, up to 24 h before.
+- Cancelling through the email link is free up to **3 h before** the
+  appointment (the saved card is then removed from Stripe). A later
+  cancellation is charged like a no-show, at the moment it's made.
+- The customer may move the appointment **once**, up to 3 h before.
 - **No-show:** after the appointment time, the barber taps **Absent** on the RDV
   card in the app; the saved card is charged **50 % of the service price**
   (off-session, once — a second tap is refused). If the bank refuses, the app
