@@ -34,6 +34,33 @@ database through the same Worker.
   (e.g. Resend's daily limit), pressing **Envoyer** again only reaches the rest.
   **Test** sends a single copy to your own address first.
 
+## Card guarantee for website bookings (Stripe)
+
+Optional. When the `STRIPE_SECRET_KEY` secret is set on the Worker, every
+website booking asks the customer to **save a card** on a Stripe Checkout page
+("setup" mode). **Nothing is charged** at booking; the slot is held for 35 min
+while they do it, and the booking is confirmed once the card is saved.
+
+- Cancelling through the email link is free, up to the appointment time; the
+  saved card is then removed from Stripe.
+- The customer may move the appointment **once**, up to 24 h before.
+- **No-show:** after the appointment time, the barber taps **Absent** on the RDV
+  card in the app; the saved card is charged **50 % of the service price**
+  (off-session, once — a second tap is refused). If the bank refuses, the app
+  says so and the button can be tried again.
+- Without `STRIPE_SECRET_KEY`, bookings are confirmed straight away as before.
+
+Setup (Stripe dashboard → Cloudflare → Workers → `barbershop` → Settings →
+Variables and Secrets):
+
+| Secret | Where to find it |
+|---|---|
+| `STRIPE_SECRET_KEY` | Stripe → Developers → API keys → Secret key (`sk_test_…` to try, `sk_live_…` for real) |
+| `STRIPE_WEBHOOK_SECRET` | Stripe → Developers → Webhooks → Add endpoint `https://barbershop.ezalazil.workers.dev/api/stripe/webhook`, events `checkout.session.completed` and `checkout.session.expired` → Signing secret (`whsec_…`) |
+
+The webhook is recommended but not required: the customer's return page also
+checks the session with Stripe directly.
+
 ## Worker
 
 `worker.js` is the Cloudflare Worker. It serves both the counter app's event

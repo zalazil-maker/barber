@@ -439,6 +439,90 @@ async function sendMail(env, to, subject, lines, extraHeaders) {
   }
 }
 
+// ── Card guarantee (Stripe) ─────────────────────────────────────────────────
+// When STRIPE_SECRET_KEY is set, a website booking only becomes confirmed once
+// the customer has saved a card through Stripe Checkout (setup mode: nothing is
+// charged). Until then the slot is held as 'pending' for CARD_HOLD_MIN minutes.
+// If the customer doesn't show up, the barber taps "Absent" in the app and the
+// saved card is charged NOSHOW_SHARE of the service price. Without the key, bookings are
+// confirmed straight away, exactly as before.
+//
+// Rules agreed with the shop:
+//   - cancelling through the link is free, up to the appointment time;
+//   - the customer may move the appointment once, up to 24 h before;
+//   - no-show: half the service price charged on the saved card.
+const NOSHOW_SHARE = 0.5;
+
+function noShowFeeCents(price) {
+  return Math.round(Number(price) * 100 * NOSHOW_SHARE);
+}
+const CARD_HOLD_MIN = 35; // Stripe Checkout sessions last at least 30 min
+const RESCHEDULE_MIN_MINUTES = 24 * 60;
+
+function eurosFromCents(cents) {
+  return (Number(cents) / 100).toFixed(2).replace(".", ",") + " €";
+}
+
+// Minutes from now (shop time) until an appointment; negative once it started.
+function minutesUntil(slotDate, slotMin) {
+  const now = shopNow();
+  return daysBetween(now.date, String(slotDate).slice(0, 10)) * 1440 + Number(slotMin) - now.minutes;
+}
+
+// Stripe takes form-encoded bodies with bracketed keys for nested objects.
+function stripeForm(obj, prefix, out) {
+  out = out || new URLSearchParams();
+  for (const [k, v] of Object.entries(obj)) {
+    if (v == null) continue;
+    const key = prefix ? `${prefix}[${k}]` : k;
+    if (typeof v === "object") stripeForm(v, key, out);
+    else out.append(key, String(v));
+  }
+  return out;
+}
+
+async function stripeApi(env, method, path, params, idempotencyKey) {
+  const headers = {
+    Authorization: "Bearer " + env.STRIPE_SECRET_KEY,
+    "Content-Type": "application/x-www-form-urlencoded",
+  };
+  if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
+  const res = await fetch("https://api.stripe.com/v1" + path, {
+    method,
+    headers,
+    body: params ? stripeForm(params).toString() : undefined,
+  });
+  let data = {};
+  try {
+    data = await res.json();
+  } catch (e) {}
+  return { ok: res.ok, status: res.status, data };
+}
+
+// Checks the Stripe-Signature header (t=…,v1=…) against the raw request body.
+async function stripeSignatureOk(rawBody, header, secret) {
+  if (!header || !secret) return false;
+  let t = "";
+  const sigs = [];
+  for (const part of String(header).split(",")) {
+    const [k, v] = part.split("=");
+    if (k === "t") t = v;
+    else if (k === "v1" && v) sigs.push(v);
+  }
+  if (!t || !sigs.length) return false;
+  if (Math.abs(Date.now() / 1000 - Number(t)) > 300) return false; // replay guard
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${t}.${rawBody}`));
+  const hex = [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return sigs.some((s) => safeEqual(s, hex));
+}
+
 // ── Marketing email ─────────────────────────────────────────────────────────
 // Sent alongside the confirmation. French law (art. L34-5 CPCE) allows this to
 // an existing customer for similar services, provided they were told when the
@@ -599,6 +683,20 @@ export default {
       await q(
         `create unique index if not exists bookings_slot_uniq
            on bookings (barber, slot_date, slot_min) where status = 'confirmed'`
+      );
+      // Card guarantee (see "Card guarantee" above). A 'pending' booking holds
+      // its slot while the customer enters a card, so the lock covers both.
+      await q("alter table bookings add column if not exists payment_status text not null default 'none'");
+      await q("alter table bookings add column if not exists stripe_session text");
+      await q("alter table bookings add column if not exists stripe_payment_intent text");
+      await q("alter table bookings add column if not exists hold_until timestamptz");
+      await q("alter table bookings add column if not exists rescheduled_at timestamptz");
+      await q("alter table bookings add column if not exists stripe_customer text");
+      await q("alter table bookings add column if not exists stripe_payment_method text");
+      await q("alter table bookings add column if not exists noshow_at timestamptz");
+      await q(
+        `create unique index if not exists bookings_slot_active_uniq
+           on bookings (barber, slot_date, slot_min) where status in ('confirmed', 'pending')`
       );
       // Editable shop configuration. Seeded from the constants above the first
       // time it runs, then owned by /admin.
@@ -846,6 +944,149 @@ export default {
       return null;
     }
 
+    const SITE = env.SITE_URL || "https://luxurybarber80.fr";
+    const stripeOn = !!env.STRIPE_SECRET_KEY;
+
+    // Link in every customer email: opens the booking on the website, where
+    // the customer can cancel or move it.
+    function manageUrl(id, tok) {
+      return `${SITE}/?rdv=${encodeURIComponent(id)}&token=${encodeURIComponent(tok)}#reserver`;
+    }
+
+    function policyLines(row) {
+      if (!["card", "charged", "charge_failed"].includes(row.payment_status)) return [];
+      return [
+        ``,
+        `Carte enregistrée : aucun débit aujourd'hui, tout se règle au salon.`,
+        `En cas d'absence sans annulation, ${eurosFromCents(noShowFeeCents(row.price))} (50 % du prix) seront débités sur cette carte.`,
+        `Annulation gratuite en un clic jusqu'à l'heure du rendez-vous.`,
+        `Changement de créneau possible une fois, jusqu'à 24 h avant.`,
+      ];
+    }
+
+    // Push to the barbers' phones + email to the shop + confirmation to the
+    // customer. Failures are swallowed: the booking is already saved.
+    async function notifyBooked(row, kind) {
+      const cfg = await loadConfig();
+      const svc = cfg.services[row.service] || { label: row.service, price: Number(row.price) };
+      const date = String(row.slot_date).slice(0, 10);
+      const when = `${date} à ${hhmm(Number(row.slot_min))}`;
+      try {
+        const subs = await q("select endpoint from push_subscriptions");
+        const dead = await sendPushes(env, subs.rows || []);
+        for (const e of dead) await q("delete from push_subscriptions where endpoint = $1", [e]);
+      } catch (e) {}
+      const moved = kind === "moved";
+      await sendMail(env, env.SHOP_EMAIL, `${moved ? "RDV déplacé" : "Nouveau RDV"} — ${row.name} — ${when}`, [
+        moved ? `Rendez-vous déplacé par le client` : `Nouveau rendez-vous en ligne`,
+        ``,
+        `Barbier    : ${row.barber}`,
+        `Prestation : ${svc.label} (${Number(row.price).toFixed(2)} €)`,
+        row.payment_status === "card" ? `Garantie   : carte enregistrée (${eurosFromCents(noShowFeeCents(row.price))} si absence)` : ``,
+        `Quand      : ${when}`,
+        `Client     : ${row.name}`,
+        `Téléphone  : ${row.phone}`,
+        row.email ? `Email      : ${row.email}` : ``,
+        row.note ? `Note       : ${row.note}` : ``,
+      ]);
+      if (row.email) {
+        await sendMail(
+          env,
+          row.email,
+          `${moved ? "Rendez-vous modifié" : "Votre rendez-vous chez Luxury Barber"} — ${when}`,
+          [
+            `Bonjour ${row.name},`,
+            ``,
+            moved ? `Votre rendez-vous a bien été déplacé :` : `Votre rendez-vous est confirmé :`,
+            ``,
+            `  ${svc.label} — ${Number(row.price).toFixed(2)} €`,
+            `  Avec ${row.barber}`,
+            `  Le ${date} à ${hhmm(Number(row.slot_min))}`,
+            ...policyLines(row),
+            ``,
+            `Luxury Barber — 11 Rue Dumeril, 80000 Amiens`,
+            ``,
+            `Gérer mon rendez-vous (annuler ou changer de créneau) :`,
+            manageUrl(row.id, row.cancel_token),
+          ]
+        );
+      }
+    }
+
+    // Marks a booking confirmed once its card is saved. Safe to call several
+    // times (the webhook and the customer's return page may both arrive):
+    // only the call that actually flips the row sends the notifications.
+    async function confirmCard(id, setupIntentId) {
+      let pm = null;
+      if (setupIntentId) {
+        const si = await stripeApi(env, "GET", "/setup_intents/" + encodeURIComponent(setupIntentId));
+        if (si.ok) pm = typeof si.data.payment_method === "string" ? si.data.payment_method : si.data.payment_method && si.data.payment_method.id;
+      }
+      if (!pm) return null;
+      let res;
+      try {
+        res = await q(
+          `update bookings set status = 'confirmed', payment_status = 'card',
+                  stripe_payment_method = $2, hold_until = null
+           where id = $1 and status in ('pending', 'expired') and payment_status = 'pending'
+           returning *`,
+          [String(id || ""), pm]
+        );
+      } catch (e) {
+        // The hold lapsed and someone else took the slot meanwhile. Nothing
+        // was charged, so the booking simply stays expired.
+        memo.clear();
+        return null;
+      }
+      const row = (res.rows || [])[0];
+      memo.clear();
+      if (row) await notifyBooked(row, "new");
+      return row || null;
+    }
+
+    // Removes the saved card from Stripe when it can no longer be needed.
+    async function forgetCard(row) {
+      if (row && row.stripe_payment_method && stripeOn) {
+        await stripeApi(env, "POST", `/payment_methods/${encodeURIComponent(row.stripe_payment_method)}/detach`);
+      }
+    }
+
+    async function bookingRow(id, tok) {
+      const r = await q("select * from bookings where id = $1 and cancel_token = $2", [
+        String(id || ""),
+        String(tok || ""),
+      ]);
+      return (r.rows || [])[0] || null;
+    }
+
+    // What the website needs to show the "manage my booking" screen.
+    async function bookingInfo(row) {
+      const cfg = await loadConfig();
+      const svc = cfg.services[row.service];
+      const mins = minutesUntil(row.slot_date, row.slot_min);
+      const moved = !!row.rescheduled_at;
+      const live = row.status === "confirmed";
+      return {
+        id: row.id,
+        status: row.status,
+        payment: row.payment_status,
+        service: svc ? svc.label : row.service,
+        serviceId: row.service,
+        barber: row.barber,
+        name: row.name,
+        date: String(row.slot_date).slice(0, 10),
+        time: hhmm(Number(row.slot_min)),
+        slot: Number(row.slot_min),
+        price: Number(row.price),
+        cardSaved: row.payment_status === "card",
+        noShowFee: noShowFeeCents(row.price) / 100,
+        rescheduled: moved,
+        minutesLeft: mins,
+        canCancel: live && mins > 0,
+        canReschedule: live && !moved && mins >= RESCHEDULE_MIN_MINUTES,
+      };
+    }
+
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
 
@@ -855,6 +1096,8 @@ export default {
       request.method === "POST" &&
       (path === "/api/book" ||
         path === "/api/cancel" ||
+        path === "/api/reschedule" ||
+        path === "/api/stripe/webhook" ||
         path === "/api/admin" ||
         path.startsWith("/api/admin/"));
 
@@ -879,6 +1122,9 @@ export default {
             skinTypeServices: cfg.skinTypeServices,
             slotMinutes: cfg.slotMinutes,
             maxDaysAhead: MAX_DAYS_AHEAD,
+            // Share of the price charged on the saved card for a no-show
+            // (0 = no card asked when booking).
+            noShowShare: stripeOn ? NOSHOW_SHARE : 0,
             hours: cfg.hours,
             today: shopNow().date,
             media: gallery.map((m) => ({
@@ -925,7 +1171,8 @@ export default {
           if (!dayRows) {
             const r = await q(
               `select 'b' as k, barber, slot_min from bookings
-                 where slot_date = $1 and status = 'confirmed'
+                 where slot_date = $1
+                   and (status = 'confirmed' or (status = 'pending' and hold_until > now()))
                union all
                select 'x' as k, barber, slot_min from blocked_slots
                  where slot_date = $1`,
@@ -1014,10 +1261,16 @@ export default {
           const cfg = await loadConfig();
           const v = validBooking(body, cfg);
           if (v.error) return json({ error: v.error }, 400);
+          await ensureSchema();
+
+          // Free the slots of customers who never finished paying.
+          await q(
+            "update bookings set status = 'expired' where status = 'pending' and hold_until < now()"
+          );
 
           const upcoming = await q(
             `select count(*)::int as n from bookings
-             where phone = $1 and status = 'confirmed' and slot_date >= $2`,
+             where phone = $1 and status in ('confirmed', 'pending') and slot_date >= $2`,
             [v.phone, shopNow().date]
           );
           if (Number((upcoming.rows || [{}])[0]?.n || 0) >= MAX_UPCOMING_PER_PHONE) {
@@ -1041,7 +1294,8 @@ export default {
           }
 
           const svc = cfg.services[v.service];
-          // For "peu importe", try each barber in turn; the unique index below
+          const needsCard = stripeOn;
+          // For "peu importe", try each barber in turn; the unique index
           // decides the winner if someone books the same slot concurrently.
           const candidates = v.barber === "any" ? cfg.barbers : [v.barber];
 
@@ -1056,9 +1310,12 @@ export default {
             const res = await q(
               `insert into bookings
                  (id, barber, service, price, slot_date, slot_min, duration_min,
-                  name, phone, email, note, cancel_token)
-               values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-               on conflict do nothing`,
+                  name, phone, email, note, cancel_token,
+                  status, payment_status, hold_until)
+               values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
+                       case when $13::text = 'pending' then now() + $15::int * interval '1 minute' end)
+               on conflict do nothing
+               returning *`,
               [
                 id,
                 barber,
@@ -1072,67 +1329,124 @@ export default {
                 v.email || null,
                 v.note || null,
                 cancelToken,
+                needsCard ? "pending" : "confirmed",
+                needsCard ? "pending" : "none",
+                CARD_HOLD_MIN,
               ]
             );
 
-            if (Number(res.rowCount || 0) === 0) continue; // slot just taken
+            const row = (res.rows || [])[0];
+            if (!row) continue; // slot just taken
 
-            // Wake the barbers' phones. Done before the response so it isn't
-            // cut short, but any failure is swallowed — the booking is saved.
-            try {
-              const subs = await q("select endpoint from push_subscriptions");
-              const dead = await sendPushes(env, subs.rows || []);
-              for (const e of dead) {
-                await q("delete from push_subscriptions where endpoint = $1", [e]);
-              }
-            } catch (e) {}
-
-            const when = `${v.date} à ${hhmm(v.slot)}`;
-            await sendMail(env, env.SHOP_EMAIL, `Nouveau RDV — ${v.name} — ${when}`, [
-              `Nouveau rendez-vous en ligne`,
-              ``,
-              `Barbier    : ${barber}`,
-              `Prestation : ${svc.label} (${svc.price.toFixed(2)} €)`,
-              `Quand      : ${when}`,
-              `Client     : ${v.name}`,
-              `Téléphone  : ${v.phone}`,
-              v.email ? `Email      : ${v.email}` : ``,
-              v.note ? `Note       : ${v.note}` : ``,
-            ]);
-            if (v.email) {
-              // The promotional email is NOT sent here — the cron handler
-              // below sends it an hour before the appointment, so it lands
-              // when the customer is about to come in, and is skipped
-              // entirely if they cancel in the meantime.
-              await sendMail(env, v.email, `Votre rendez-vous chez Luxury Barber — ${when}`, [
-                `Bonjour ${v.name},`,
-                ``,
-                `Votre rendez-vous est confirmé :`,
-                ``,
-                `  ${svc.label} — ${svc.price.toFixed(2)} €`,
-                `  Avec ${barber}`,
-                `  Le ${v.date} à ${hhmm(v.slot)}`,
-                ``,
-                `Luxury Barber — 11 Rue Dumeril, 80000 Amiens`,
-                ``,
-                `Un empêchement ? Annulez ici :`,
-                `${env.SITE_URL || "https://luxurybarber.fr"}/?annuler=${id}&token=${cancelToken}`,
-              ]);
+            if (!needsCard) {
+              await notifyBooked(row, "new");
+              return json({
+                ok: true,
+                id,
+                cancelToken,
+                barber,
+                service: svc.label,
+                price: svc.price,
+                date: v.date,
+                time: hhmm(v.slot),
+              });
             }
 
+            // Stripe Checkout in "setup" mode: the customer saves a card,
+            // nothing is charged. The session lasts just over Stripe's
+            // 30-minute minimum, inside our 35-minute hold.
+            const fail = async () => {
+              await q("update bookings set status = 'expired' where id = $1", [id]);
+              return json(
+                { error: "L'enregistrement de la carte est momentanément indisponible. Réessayez ou appelez le salon." },
+                502
+              );
+            };
+            const customer = await stripeApi(env, "POST", "/customers", {
+              email: v.email,
+              name: v.name,
+              phone: v.phone,
+              metadata: { booking_id: id },
+            });
+            if (!customer.ok || !customer.data.id) return fail();
+            const back = `${SITE}/?rdv=${encodeURIComponent(id)}&token=${encodeURIComponent(cancelToken)}`;
+            const fee = eurosFromCents(noShowFeeCents(svc.price));
+            const session = await stripeApi(env, "POST", "/checkout/sessions", {
+              mode: "setup",
+              currency: "eur",
+              locale: "fr",
+              customer: customer.data.id,
+              payment_method_types: { 0: "card" },
+              client_reference_id: id,
+              expires_at: Math.floor(Date.now() / 1000) + 31 * 60,
+              success_url: back + "&carte=1#reserver",
+              cancel_url: back + "&abandon=1#reserver",
+              metadata: { booking_id: id },
+              setup_intent_data: {
+                metadata: { booking_id: id },
+                description: `Garantie RDV ${svc.label} — ${v.date} ${hhmm(v.slot)} — ${barber}`,
+              },
+              custom_text: {
+                submit: {
+                  message: `Aucun débit aujourd'hui. En cas d'absence sans annulation au rendez-vous du ${v.date} à ${hhmm(v.slot)}, Luxury Barber débitera ${fee} sur cette carte.`,
+                },
+              },
+            });
+            if (!session.ok || !session.data.url) return fail();
+            await q("update bookings set stripe_session = $2, stripe_customer = $3 where id = $1", [
+              id,
+              session.data.id,
+              customer.data.id,
+            ]);
             return json({
               ok: true,
+              pending: true,
+              checkoutUrl: session.data.url,
               id,
               cancelToken,
-              barber,
-              service: svc.label,
-              price: svc.price,
-              date: v.date,
-              time: hhmm(v.slot),
             });
           }
 
           return json({ error: "Ce créneau vient d'être réservé. Choisissez-en un autre." }, 409);
+        }
+
+        // Booking status for the website: the return page after payment and
+        // the "manage my booking" screen. If the customer is back from Stripe
+        // before the webhook arrived, the session is checked directly.
+        if (path === "/api/booking") {
+          await ensureSchema();
+          let row = await bookingRow(url.searchParams.get("id"), url.searchParams.get("token"));
+          if (!row) return json({ error: "Rendez-vous introuvable." }, 404);
+          if (row.status === "pending" && row.stripe_session && stripeOn) {
+            const s = await stripeApi(env, "GET", "/checkout/sessions/" + encodeURIComponent(row.stripe_session));
+            if (s.ok && s.data.status === "complete" && s.data.setup_intent) {
+              await confirmCard(row.id, s.data.setup_intent);
+            } else if (s.ok && s.data.status === "expired") {
+              await q("update bookings set status = 'expired' where id = $1 and status = 'pending'", [row.id]);
+              memo.clear();
+            }
+            row = await bookingRow(row.id, row.cancel_token);
+          }
+          return json(await bookingInfo(row));
+        }
+
+        // Stripe tells us a card was saved (or a session expired).
+        if (path === "/api/stripe/webhook") {
+          if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
+          const raw = await request.text();
+          const ok = await stripeSignatureOk(raw, request.headers.get("Stripe-Signature"), env.STRIPE_WEBHOOK_SECRET);
+          if (!ok) return json({ error: "Bad signature" }, 400);
+          const evt = JSON.parse(raw);
+          const obj = (evt.data && evt.data.object) || {};
+          const bookingId = (obj.metadata && obj.metadata.booking_id) || obj.client_reference_id;
+          await ensureSchema();
+          if (evt.type === "checkout.session.completed" && obj.setup_intent && bookingId) {
+            await confirmCard(bookingId, obj.setup_intent);
+          } else if (evt.type === "checkout.session.expired" && bookingId) {
+            await q("update bookings set status = 'expired' where id = $1 and status = 'pending'", [bookingId]);
+            memo.clear();
+          }
+          return json({ received: true });
         }
 
         // One-click unsubscribe from the marketing email. Reached from the
@@ -1178,15 +1492,101 @@ export default {
           if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
           const body = await request.json();
           await ensureSchema();
-          const res = await q(
-            `update bookings set status = 'cancelled', cancelled_at = now()
-             where id = $1 and cancel_token = $2 and status = 'confirmed'`,
-            [String(body.id || ""), String(body.token || "")]
-          );
-          if (Number(res.rowCount || 0) === 0) {
+          const row = await bookingRow(body.id, body.token);
+          if (!row || !["confirmed", "pending"].includes(row.status)) {
             return json({ error: "Rendez-vous introuvable ou déjà annulé." }, 404);
           }
+
+          // Not paid yet: just release the slot and close the payment page.
+          if (row.status === "pending") {
+            await q("update bookings set status = 'cancelled', cancelled_at = now() where id = $1", [row.id]);
+            if (row.stripe_session && stripeOn) {
+              await stripeApi(env, "POST", `/checkout/sessions/${encodeURIComponent(row.stripe_session)}/expire`);
+            }
+            return json({ ok: true });
+          }
+
+          const info = await bookingInfo(row);
+          if (!info.canCancel) return json({ error: "Ce rendez-vous est déjà passé." }, 409);
+          await q("update bookings set status = 'cancelled', cancelled_at = now() where id = $1", [row.id]);
+          await forgetCard(row);
+          const when = `${info.date} à ${info.time}`;
+          await sendMail(env, env.SHOP_EMAIL, `RDV annulé — ${row.name} — ${when}`, [
+            `Rendez-vous annulé par le client`,
+            ``,
+            `Barbier : ${row.barber}`,
+            `Quand   : ${when}`,
+            `Client  : ${row.name} (${row.phone})`,
+          ]);
+          if (row.email) {
+            await sendMail(env, row.email, `Rendez-vous annulé — ${when}`, [
+              `Bonjour ${row.name},`,
+              ``,
+              `Votre rendez-vous du ${when} est bien annulé. Aucun montant ne sera débité.`,
+              ``,
+              `À bientôt chez Luxury Barber — ${SITE}`,
+            ]);
+          }
           return json({ ok: true });
+        }
+
+        // Move a confirmed booking to another slot with the same barber,
+        // once, up to 24 h before.
+        if (path === "/api/reschedule") {
+          if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
+          const body = await request.json();
+          await ensureSchema();
+          const row = await bookingRow(body.id, body.token);
+          if (!row || row.status !== "confirmed") {
+            return json({ error: "Rendez-vous introuvable ou annulé." }, 404);
+          }
+          const info = await bookingInfo(row);
+          if (!info.canReschedule) {
+            return json(
+              {
+                error: info.rescheduled
+                  ? "Ce rendez-vous a déjà été déplacé une fois."
+                  : "Le créneau ne peut plus être changé moins de 24 h avant le rendez-vous.",
+              },
+              409
+            );
+          }
+
+          const cfg = await loadConfig();
+          if (!isValidDate(body.date)) return json({ error: "Date invalide." }, 400);
+          const now = shopNow();
+          const ahead = daysBetween(now.date, body.date);
+          if (ahead < 0 || ahead > MAX_DAYS_AHEAD) return json({ error: "Date invalide." }, 400);
+          const slot = Number(body.slot);
+          if (!Number.isInteger(slot) || !slotsForDate(body.date, cfg).includes(slot)) {
+            return json({ error: "Créneau invalide." }, 400);
+          }
+          if (ahead === 0 && slot <= now.minutes) return json({ error: "Ce créneau est déjà passé." }, 400);
+          const blocked = await q(
+            `select 1 from blocked_slots
+             where slot_date = $1 and (barber = $2 or barber = 'ALL')
+               and (slot_min is null or slot_min = $3) limit 1`,
+            [body.date, row.barber, slot]
+          );
+          if ((blocked.rows || []).length) return json({ error: "Ce créneau n'est plus disponible." }, 409);
+
+          await q(
+            "update bookings set status = 'expired' where status = 'pending' and hold_until < now()"
+          );
+          let moved;
+          try {
+            moved = await q(
+              `update bookings set slot_date = $2, slot_min = $3, rescheduled_at = now(), promo_sent_at = null
+               where id = $1 and status = 'confirmed' returning *`,
+              [row.id, body.date, slot]
+            );
+          } catch (e) {
+            return json({ error: "Ce créneau vient d'être réservé. Choisissez-en un autre." }, 409);
+          }
+          const newRow = (moved.rows || [])[0];
+          if (!newRow) return json({ error: "Rendez-vous introuvable ou annulé." }, 404);
+          await notifyBooked(newRow, "moved");
+          return json({ ok: true, ...(await bookingInfo(newRow)) });
         }
 
         // ── Admin (counter app) ──────────────────────────────────────────
@@ -1202,9 +1602,10 @@ export default {
           await ensureSchema();
           const rows = await q(
             `select id, barber, service, price, slot_date, slot_min, name, phone,
-                    email, note, status, created_at
+                    email, note, status, created_at,
+                    payment_status, rescheduled_at, noshow_at
              from bookings
-             where slot_date between $1 and $2
+             where slot_date between $1 and $2 and status not in ('pending', 'expired')
              order by slot_date, slot_min`,
             [from, to]
           );
@@ -1666,11 +2067,69 @@ export default {
           await ensureSchema();
 
           if (body.op === "cancel") {
+            const r = await q("select * from bookings where id = $1", [String(body.id || "")]);
             await q(
               `update bookings set status = 'cancelled', cancelled_at = now() where id = $1`,
               [String(body.id || "")]
             );
+            await forgetCard((r.rows || [])[0]);
             return json({ ok: true });
+          }
+
+          // No-show: the barber taps "Absent" after the appointment time and
+          // the card saved at booking is charged the no-show fee, once.
+          if (body.op === "noshow") {
+            if (!stripeOn) return json({ error: "Stripe n'est pas configuré." }, 400);
+            const r = await q("select * from bookings where id = $1", [String(body.id || "")]);
+            const row = (r.rows || [])[0];
+            if (!row || row.status !== "confirmed") return json({ error: "Rendez-vous introuvable ou annulé." }, 404);
+            if (row.payment_status === "charged") return json({ error: "Les frais d'absence ont déjà été débités." }, 409);
+            if (!row.stripe_payment_method || !row.stripe_customer) {
+              return json({ error: "Aucune carte enregistrée pour ce rendez-vous." }, 400);
+            }
+            if (minutesUntil(row.slot_date, row.slot_min) > 0) {
+              return json({ error: "Le rendez-vous n'a pas encore commencé." }, 409);
+            }
+            const when = `${String(row.slot_date).slice(0, 10)} à ${hhmm(Number(row.slot_min))}`;
+            const pi = await stripeApi(
+              env,
+              "POST",
+              "/payment_intents",
+              {
+                amount: noShowFeeCents(row.price),
+                currency: "eur",
+                customer: row.stripe_customer,
+                payment_method: row.stripe_payment_method,
+                off_session: "true",
+                confirm: "true",
+                description: `Absence au rendez-vous du ${when} — Luxury Barber`,
+                metadata: { booking_id: row.id, reason: "no-show" },
+              },
+              "noshow-" + row.id
+            );
+            const charged = pi.ok && pi.data.status === "succeeded";
+            await q(
+              `update bookings set status = $2, payment_status = $3, noshow_at = now() where id = $1`,
+              [row.id, charged ? "noshow" : "confirmed", charged ? "charged" : "charge_failed"]
+            );
+            if (!charged) {
+              const why = (pi.data.error && pi.data.error.message) || pi.data.status || "refusé";
+              return json(
+                { error: `Le débit de ${eurosFromCents(noShowFeeCents(row.price))} a échoué (${why}). La banque du client demande peut-être une validation.` },
+                402
+              );
+            }
+            if (row.email) {
+              await sendMail(env, row.email, `Absence au rendez-vous du ${when}`, [
+                `Bonjour ${row.name},`,
+                ``,
+                `Vous n'êtes pas venu à votre rendez-vous du ${when} et il n'a pas été annulé.`,
+                `Comme indiqué lors de la réservation, ${eurosFromCents(noShowFeeCents(row.price))} (50 % du prix) ont été débités sur votre carte.`,
+                ``,
+                `Luxury Barber — 11 Rue Dumeril, 80000 Amiens — ${SITE}`,
+              ]);
+            }
+            return json({ ok: true, charged: noShowFeeCents(row.price) / 100 });
           }
 
           if (body.op === "block") {

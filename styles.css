@@ -1106,3 +1106,6 @@ header h1 {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* Website booking guaranteed by a saved card (no-show fee) */
+.rdv-card-saved { margin-top: 6px; font-size: 13px; font-weight: 600; color: #c4b5fd; }

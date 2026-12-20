@@ -1241,6 +1241,16 @@ function renderRegister() {
 }
 
 // ── RDV (online bookings) ──────────────────────────────────────────────────
+// No-show fee charged on the card saved at booking: half the price.
+function noShowFee(b) {
+  return Math.round(Number(b.price) * 100 * 0.5) / 100;
+}
+// True once the appointment time has passed (the "Absent" button only shows then).
+function rdvStarted(b) {
+  const [y, m, d] = String(b.slot_date).slice(0, 10).split("-").map(Number);
+  const start = new Date(y, m - 1, d, 0, Number(b.slot_min) || 0).getTime();
+  return Date.now() >= start;
+}
 function rdvDateISO() {
   const d = new Date();
   d.setDate(d.getDate() + state.rdvTab.dayOffset);
@@ -1669,10 +1679,16 @@ function renderRDV() {
               <a class="rdv-phone" href="tel:${esc(String(b.phone).replace(/\s/g, ""))}">${esc(b.phone)}</a>
             </div>
             ${b.note ? `<div class="rdv-note">${esc(b.note)}</div>` : ""}
+            ${b.payment_status === "card" || b.payment_status === "charge_failed"
+              ? `<div class="rdv-card-saved">💳 Carte enregistrée · ${noShowFee(b).toFixed(2)}€ si absence${b.payment_status === "charge_failed" ? " · ⚠️ débit refusé" : ""}${b.rescheduled_at ? " · déplacé par le client" : ""}</div>`
+              : ""}
           </div>
           <div class="rdv-actions">
             <button class="rdv-btn primary" data-action="rdv-encaisser"
               data-barber="${esc(b.barber)}" data-price="${esc(b.price)}">Encaisser</button>
+            ${(b.payment_status === "card" || b.payment_status === "charge_failed") && rdvStarted(b)
+              ? `<button class="rdv-btn danger" data-action="rdv-noshow" data-id="${esc(b.id)}" data-fee="${noShowFee(b).toFixed(2)}" data-name="${esc(b.name)}">Absent</button>`
+              : ""}
             <button class="rdv-btn danger" data-action="rdv-cancel" data-id="${esc(b.id)}">Annuler</button>
           </div>
         </div>`;
@@ -1698,7 +1714,7 @@ function renderRDV() {
     }
 
     if (cancelled.length) {
-      html += `<div class="rdv-section-title">Annulés</div><div class="rdv-list">`;
+      html += `<div class="rdv-section-title">Annulés / absents</div><div class="rdv-list">`;
       for (const b of cancelled) {
         html += `<div class="rdv-card cancelled">
           <div class="rdv-time">${slotHHMM(Number(b.slot_min))}</div>
@@ -1706,6 +1722,7 @@ function renderRDV() {
             <div class="rdv-line1"><span class="rdv-barber ${barberColorClass(b.barber)}">${esc(b.barber)}</span>
             <span class="rdv-service">${esc(SERVICE_LABELS[b.service] || b.service)}</span></div>
             <div class="rdv-line2"><span class="rdv-name">${esc(b.name)}</span></div>
+            ${b.status === "noshow" ? `<div class="rdv-card-saved">Absent · ${noShowFee(b).toFixed(2)}€ débités sur sa carte</div>` : ""}
           </div>
         </div>`;
       }
@@ -3036,6 +3053,19 @@ function handleAction(action, data) {
         .catch((err) => {
           state.rdvTab.error = String(err.message || err);
           render();
+        });
+      break;
+    }
+    case "rdv-noshow": {
+      if (!confirm(`${data.name} n'est pas venu ?\n\nSa carte sera débitée de ${data.fee}€ (50 % du prix). Ce débit est définitif.`)) return;
+      rdvAdmin({ op: "noshow", id: data.id })
+        .then((r) => {
+          showToast(`Absence : ${r && r.charged != null ? r.charged : data.fee}€ débités`);
+          loadRDV(true);
+        })
+        .catch((err) => {
+          state.rdvTab.error = String(err.message || err);
+          loadRDV(true);
         });
       break;
     }
