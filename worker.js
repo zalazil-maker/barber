@@ -483,10 +483,16 @@ function stripeForm(obj, prefix, out) {
   return out;
 }
 
+const STRIPE_API_VERSION = "2025-03-31.basil";
+
 async function stripeApi(env, method, path, params, idempotencyKey) {
   const headers = {
     Authorization: "Bearer " + env.STRIPE_SECRET_KEY,
     "Content-Type": "application/x-www-form-urlencoded",
+    // Pin the API version this code was written against: new Stripe accounts
+    // default to the latest version, which rejects payment_method_types on
+    // Checkout Sessions (and may change other fields we rely on).
+    "Stripe-Version": STRIPE_API_VERSION,
   };
   if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
   const res = await fetch("https://api.stripe.com/v1" + path, {
