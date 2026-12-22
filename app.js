@@ -86,6 +86,9 @@ const state = {
     loadedFor: null,
     push: "unknown", // unknown | on | off | denied | unsupported
     pushBusy: false,
+    prices: null, // Planity price list, loaded when the editor opens
+    pricesOpen: false,
+    pricesBusy: false,
   },
   campaign: {
     ...loadCampaignDraft(),
@@ -1434,6 +1437,57 @@ function b64urlToUint8(s) {
   return out;
 }
 
+// ── Planity price list (Planity emails carry no price) ─────────────────────
+async function planityPricesCall(prices) {
+  const res = await fetch(`${WORKER_URL}/api/admin/planity-prices`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(prices ? { key: state.rdvTab.key, prices } : { key: state.rdvTab.key }),
+  });
+  const j = await res.json();
+  if (!res.ok) throw new Error(j.error || "Erreur " + res.status);
+  return j.prices || [];
+}
+
+// Copies what is typed in the editor back into state before a re-render.
+function readPlanityPriceInputs() {
+  const t = state.rdvTab;
+  if (!t.prices) return;
+  t.prices = t.prices.map((p, i) => ({
+    name: (document.getElementById(`pp-name-${i}`) || {}).value ?? p.name,
+    price: (document.getElementById(`pp-price-${i}`) || {}).value ?? p.price,
+    duration: (document.getElementById(`pp-dur-${i}`) || {}).value ?? p.duration,
+  }));
+}
+
+function renderPlanityPrices() {
+  const t = state.rdvTab;
+  if (!t.pricesOpen) {
+    return `<button class="rdv-btn wide" data-action="pp-open">💶 Prix Planity</button>`;
+  }
+  let html = `<div class="rdv-section-title">Prix Planity</div>
+    <p class="rdv-hint">Planity n'envoie pas le prix dans ses emails : l'app le retrouve ici grâce au nom de la prestation (majuscules, accents et emojis ignorés).</p>`;
+  if (t.pricesBusy && !t.prices) return html + `<div class="rdv-empty">Chargement…</div>`;
+  html += `<div class="pp-list">`;
+  (t.prices || []).forEach((p, i) => {
+    const price = p.price == null ? "" : String(p.price);
+    const dur = p.duration == null ? "" : String(p.duration);
+    html += `<div class="pp-row">
+      <input id="pp-name-${i}" class="pp-name" type="text" maxlength="120" placeholder="Nom exact sur Planity" value="${esc(p.name)}">
+      <input id="pp-price-${i}" class="pp-price" type="text" inputmode="decimal" placeholder="€" value="${esc(price)}">
+      <input id="pp-dur-${i}" class="pp-dur" type="text" inputmode="numeric" placeholder="min" value="${esc(dur)}">
+      <button class="rdv-btn" data-action="pp-del" data-i="${i}" aria-label="Supprimer">✕</button>
+    </div>`;
+  });
+  html += `</div>
+    <div class="rdv-blockrow">
+      <button class="rdv-btn" data-action="pp-add">+ Ajouter</button>
+      <button class="rdv-btn primary" data-action="pp-save" ${t.pricesBusy ? "disabled" : ""}>${t.pricesBusy ? "…" : "Enregistrer"}</button>
+      <button class="rdv-btn" data-action="pp-close">Fermer</button>
+    </div>`;
+  return html;
+}
+
 async function rdvAdmin(payload) {
   const res = await fetch(`${WORKER_URL}/api/admin`, {
     method: "POST",
@@ -1676,17 +1730,21 @@ function renderRDV() {
       html += `<div class="rdv-empty">Aucun rendez-vous ce jour-là.</div>`;
     } else {
       const total = active.reduce((s, b) => s + Number(b.price || 0), 0);
-      html += `<div class="rdv-summary">${active.length} RDV · ${total.toFixed(2)}€ attendus</div>`;
+      const planityCount = active.filter((b) => b.source === "planity").length;
+      html += `<div class="rdv-summary">${active.length} RDV${planityCount ? ` (dont ${planityCount} Planity)` : ""} · ${total.toFixed(2)}€ attendus</div>`;
       html += `<div class="rdv-list">`;
       for (const b of active) {
         const cls = barberColorClass(b.barber);
-        html += `<div class="rdv-card">
-          <div class="rdv-time">${slotHHMM(Number(b.slot_min))}</div>
+        const isPlanity = b.source === "planity";
+        const hasPrice = b.price != null && b.price !== "";
+        html += `<div class="rdv-card${isPlanity ? " planity" : ""}">
+          <div class="rdv-time">${slotHHMM(Number(b.slot_min))}${isPlanity && b.end_min != null ? `<span class="rdv-end">${slotHHMM(Number(b.end_min))}</span>` : ""}</div>
           <div class="rdv-body">
             <div class="rdv-line1">
               <span class="rdv-barber ${cls}">${esc(b.barber)}</span>
+              ${isPlanity ? `<span class="rdv-src-planity">Planity</span>` : ""}
               <span class="rdv-service">${esc(SERVICE_LABELS[b.service] || b.service)}</span>
-              <span class="rdv-price">${Number(b.price).toFixed(2)}€</span>
+              <span class="rdv-price">${hasPrice ? Number(b.price).toFixed(2) + "€" : "prix ?"}</span>
             </div>
             <div class="rdv-line2">
               <span class="rdv-name">${esc(b.name)}</span>
@@ -1699,11 +1757,11 @@ function renderRDV() {
           </div>
           <div class="rdv-actions">
             <button class="rdv-btn primary" data-action="rdv-encaisser"
-              data-barber="${esc(b.barber)}" data-price="${esc(b.price)}">Encaisser</button>
-            ${(b.payment_status === "card" || b.payment_status === "charge_failed") && rdvStarted(b)
+              data-barber="${esc(b.barber)}" data-price="${hasPrice ? esc(b.price) : ""}">Encaisser</button>
+            ${!isPlanity && (b.payment_status === "card" || b.payment_status === "charge_failed") && rdvStarted(b)
               ? `<button class="rdv-btn danger" data-action="rdv-noshow" data-id="${esc(b.id)}" data-fee="${noShowFee(b).toFixed(2)}" data-name="${esc(b.name)}">Absent</button>`
               : ""}
-            <button class="rdv-btn danger" data-action="rdv-cancel" data-id="${esc(b.id)}">Annuler</button>
+            ${isPlanity ? "" : `<button class="rdv-btn danger" data-action="rdv-cancel" data-id="${esc(b.id)}">Annuler</button>`}
           </div>
         </div>`;
       }
@@ -1734,6 +1792,7 @@ function renderRDV() {
           <div class="rdv-time">${slotHHMM(Number(b.slot_min))}</div>
           <div class="rdv-body">
             <div class="rdv-line1"><span class="rdv-barber ${barberColorClass(b.barber)}">${esc(b.barber)}</span>
+            ${b.source === "planity" ? `<span class="rdv-src-planity">Planity</span>` : ""}
             <span class="rdv-service">${esc(SERVICE_LABELS[b.service] || b.service)}</span></div>
             <div class="rdv-line2"><span class="rdv-name">${esc(b.name)}</span></div>
             ${b.status === "noshow" ? `<div class="rdv-card-saved">Absent · ${noShowFee(b).toFixed(2)}€ débités sur sa carte</div>` : ""}
@@ -1752,6 +1811,7 @@ function renderRDV() {
     html += `</div>`;
 
     html += renderPushRow();
+    html += renderPlanityPrices();
     html += renderCampaign();
     html += `<button class="rdv-btn wide" data-action="rdv-refresh">Rafraîchir</button>`;
   }
@@ -3090,6 +3150,46 @@ function handleAction(action, data) {
         });
       break;
     }
+    case "pp-open": {
+      const t = state.rdvTab;
+      t.pricesOpen = true;
+      t.pricesBusy = true;
+      render();
+      planityPricesCall()
+        .then((list) => { t.prices = list; })
+        .catch((err) => { t.error = String(err.message || err); t.pricesOpen = false; })
+        .finally(() => { t.pricesBusy = false; render(); });
+      break;
+    }
+    case "pp-close":
+      state.rdvTab.pricesOpen = false;
+      render();
+      break;
+    case "pp-add":
+      readPlanityPriceInputs();
+      state.rdvTab.prices = [...(state.rdvTab.prices || []), { name: "", price: "", duration: "" }];
+      render();
+      break;
+    case "pp-del":
+      readPlanityPriceInputs();
+      state.rdvTab.prices = (state.rdvTab.prices || []).filter((_, i) => i !== Number(data.i));
+      render();
+      break;
+    case "pp-save": {
+      const t = state.rdvTab;
+      readPlanityPriceInputs();
+      t.pricesBusy = true;
+      render();
+      planityPricesCall(t.prices.filter((p) => String(p.name || "").trim()))
+        .then((list) => {
+          t.prices = list;
+          showToast("Prix Planity enregistrés");
+          loadRDV(true);
+        })
+        .catch((err) => alert(String(err.message || err)))
+        .finally(() => { t.pricesBusy = false; render(); });
+      break;
+    }
     case "rdv-unblock": {
       rdvAdmin({ op: "unblock", id: data.id })
         .then(() => loadRDV(true))
@@ -3119,7 +3219,7 @@ function handleAction(action, data) {
       state.tab = "register";
       state.view = "payment";
       state.selectedBarber = data.barber;
-      state.amount = String(Math.round(Number(data.price)));
+      state.amount = data.price === "" || data.price == null ? "" : String(Math.round(Number(data.price)));
       state.coupon = false;
       state.rdv = false;
       state.entryDate = null;

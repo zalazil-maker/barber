@@ -1112,3 +1112,13 @@ header h1 {
 
 /* Website booking guaranteed by a saved card (no-show fee) */
 .rdv-card-saved { margin-top: 6px; font-size: 13px; font-weight: 600; color: #c4b5fd; }
+
+/* ── Planity bookings ───────────────────────────────────── */
+.rdv-src-planity { font-size: 11px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
+  padding: 2px 7px; border-radius: 999px; background: rgba(45, 212, 191, 0.15); color: #5eead4; }
+.rdv-card.planity { border-color: rgba(45, 212, 191, 0.35); }
+.rdv-end { display: block; font-size: 12px; font-weight: 500; opacity: 0.6; }
+.pp-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+.pp-row { display: grid; grid-template-columns: 1fr 64px 52px auto; gap: 6px; align-items: center; }
+.pp-row input { min-width: 0; padding: 10px 8px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.15);
+  background: rgba(255,255,255,0.06); color: #fff; font-size: 14px; }

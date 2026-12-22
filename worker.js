@@ -439,6 +439,117 @@ async function sendMail(env, to, subject, lines, extraHeaders) {
   }
 }
 
+// ── Planity sync ────────────────────────────────────────────────────────────
+// A Google Apps Script in the shop's Gmail forwards every Planity notification
+// to /api/planity/ingest. New bookings appear in the app's RDV tab, push a
+// notification and block the overlapping slots on the website; "RDV annulé"
+// emails cancel them again. Planity's emails carry no price, so the price comes
+// from the editable planity_prices list, matched on the service name.
+const PLANITY_PRICES_SEED = [
+  { name: "Coupe homme", price: 21.99, duration: 35 },
+  { name: "Barbe", price: 10.99, duration: 15 },
+  { name: "Visage Transformation + Barbe", price: 14.99, duration: 20 },
+  { name: "Le traitement complet !", price: 35.99, duration: 60 },
+  { name: "Coupe + Barbe + Soin Visage 2 produit Offre limitée Noël !", price: 22.99, duration: 45 },
+  { name: "Coupe Enfant -10 ans", price: null, duration: 30 },
+];
+
+// Lower-case, no accents, no emoji or punctuation (except +), single spaces.
+function normLabel(v) {
+  return String(v || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9+]+/g, " ")
+    .trim();
+}
+
+const FR_MONTHS = {
+  janvier: 1, fevrier: 2, mars: 3, avril: 4, mai: 5, juin: 6,
+  juillet: 7, aout: 8, septembre: 9, octobre: 10, novembre: 11, decembre: 12,
+};
+
+// Reads a Planity notification ("RDV …" or "RDV annulé …"). Returns null for
+// anything else (exports, newsletters).
+function parsePlanityEmail(subject, body) {
+  const subj = String(subject || "").replace(/\s+/g, " ").trim();
+  const text = String(body || "").replace(/\r/g, "").replace(/\*/g, "");
+  if (!/^RDV\b/i.test(subj) || !/Date et heure du RDV/i.test(text)) return null;
+  const flat = text.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  const d = flat.match(/Date et heure du RDV:\s*[a-z]+\s+(\d{1,2})\s+([a-z]+)\s+(\d{4})/i);
+  if (!d) return null;
+  const month = FR_MONTHS[d[2].toLowerCase()];
+  if (!month) return null;
+  const date = `${d[3]}-${String(month).padStart(2, "0")}-${String(d[1]).padStart(2, "0")}`;
+  const field = (label) => {
+    const m = text.match(new RegExp("^\\s*" + label + ":\\s*(.*)$", "mi"));
+    return m ? m[1].trim() : "";
+  };
+  const first = field("Pr[ée]nom");
+  const last = field("Nom");
+  const toMin = (h, m) => Number(h) * 60 + Number(m);
+  const lines = [];
+  const re = /^\s*-\s*(.+?)\s+de\s+(\d{1,2}):(\d{2})\s+[àa]\s+(\d{1,2}):(\d{2})(?:\s*\([^)]*\))?(?:\s+avec\s+(.+?))?\s*$/gm;
+  let m;
+  while ((m = re.exec(text))) {
+    lines.push({ label: m[1].trim(), start: toMin(m[2], m[3]), end: toMin(m[4], m[5]), barber: (m[6] || "").trim() });
+  }
+  if (!lines.length) {
+    const t = subj.match(/de\s+(\d{1,2}):(\d{2})\s+[àa]\s+(\d{1,2}):(\d{2})/);
+    if (!t) return null;
+    lines.push({ label: "Planity", start: toMin(t[1], t[2]), end: toMin(t[3], t[4]), barber: "" });
+  }
+  return {
+    cancel: /^RDV\s+annul/i.test(subj),
+    date,
+    name: `${first} ${last}`.trim() || "Client Planity",
+    email: field("Email"),
+    phone: field("T[ée]l[ée]phone"),
+    lines,
+  };
+}
+
+// Fallback when the plain-text part is missing or odd: Planity's HTML is a
+// few <p>/<br> blocks, so line breaks are all that matter.
+function htmlToText(html) {
+  return String(html || "")
+    .replace(/<\s*(br|\/p|\/div|\/li|\/tr)[^>]*>/gi, "\n")
+    .replace(/<style[\s\S]*?<\/style>|<script[\s\S]*?<\/script>/gi, "")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">");
+}
+
+// "Amin" on Planity is "Amine" in the app: match on either name starting
+// with the other. Returns the app's spelling, or the Planity name as-is.
+function mapPlanityBarber(raw, barbers) {
+  const n = normLabel(raw);
+  if (!n) return "?";
+  for (const b of barbers) {
+    const k = normLabel(b);
+    if (k === n || k.startsWith(n) || n.startsWith(k)) return b;
+  }
+  return String(raw).slice(0, 40);
+}
+
+// Exact name first, otherwise the longest list entry contained in the
+// label (or containing it), so "Barbe" never wins over "Visage … + Barbe".
+function planityPriceFor(label, prices) {
+  const n = normLabel(label);
+  let best = null;
+  for (const p of prices) {
+    const k = normLabel(p.name);
+    if (!k) continue;
+    if (k === n) return p;
+    if ((n.includes(k) || k.includes(n)) && (!best || k.length > normLabel(best.name).length)) best = p;
+  }
+  return best;
+}
+
 // ── Card guarantee (Stripe) ─────────────────────────────────────────────────
 // When STRIPE_SECRET_KEY is set, a website booking only becomes confirmed once
 // the customer has saved a card through Stripe Checkout (setup mode: nothing is
@@ -851,6 +962,41 @@ export default {
            created_at timestamptz not null default now()
          )`
       );
+      await q(
+        `create table if not exists planity_bookings (
+           id text primary key,
+           barber text not null,
+           service text not null,
+           price numeric(6,2),
+           slot_date date not null,
+           start_min int not null,
+           end_min int not null,
+           name text not null,
+           phone text,
+           email text,
+           status text not null default 'confirmed',
+           created_at timestamptz not null default now(),
+           cancelled_at timestamptz
+         )`
+      );
+      await q(
+        `create table if not exists planity_prices (
+           name text primary key,
+           price numeric(6,2),
+           duration int,
+           sort int not null default 0
+         )`
+      );
+      const pp = await q("select count(*)::int as n from planity_prices");
+      if (!Number((pp.rows || [{}])[0]?.n || 0)) {
+        let i = 0;
+        for (const p of PLANITY_PRICES_SEED) {
+          await q(
+            "insert into planity_prices (name, price, duration, sort) values ($1,$2,$3,$4) on conflict do nothing",
+            [p.name, p.price, p.duration, i++]
+          );
+        }
+      }
     }
 
     // Brings an older `events` table up to date. Both statements are no-ops
@@ -1133,6 +1279,7 @@ export default {
         path === "/api/cancel" ||
         path === "/api/reschedule" ||
         path === "/api/stripe/webhook" ||
+        path === "/api/planity/ingest" ||
         path === "/api/admin" ||
         path.startsWith("/api/admin/"));
 
@@ -1210,13 +1357,19 @@ export default {
                    and (status = 'confirmed' or (status = 'pending' and hold_until > now()))
                union all
                select 'x' as k, barber, slot_min from blocked_slots
-                 where slot_date = $1`,
+                 where slot_date = $1
+               union all
+               select 'p' as k, barber, start_min * 10000 + end_min from planity_bookings
+                 where slot_date = $1 and status = 'confirmed'`,
               [date]
             );
             dayRows = memoSet("avail:" + date, r.rows || []);
           }
           const takenRows = dayRows.filter((r) => r.k === "b");
           const blockedRows = dayRows.filter((r) => r.k === "x");
+          // Planity bookings: start and end packed as start*10000+end. A grid
+          // slot is taken when it overlaps the appointment at all.
+          const planityRows = dayRows.filter((r) => r.k === "p");
 
           const out = {};
           for (const b of cfg.barbers) {
@@ -1229,6 +1382,12 @@ export default {
               if (r.barber !== b && r.barber !== "ALL") continue;
               if (r.slot_min == null) wholeDayOff = true;
               else busy.add(Number(r.slot_min));
+            }
+            for (const r of planityRows) {
+              if (r.barber !== b) continue;
+              const packed = Number(r.slot_min);
+              const ps = Math.floor(packed / 10000), pe = packed % 10000;
+              for (const s of all) if (s < pe && s + cfg.slotMinutes > ps) busy.add(s);
             }
             out[b] = wholeDayOff
               ? []
@@ -1317,12 +1476,17 @@ export default {
 
           const blockedSql = `select 1 from blocked_slots
              where slot_date = $1 and (barber = $2 or barber = 'ALL')
-               and (slot_min is null or slot_min = $3) limit 1`;
+               and (slot_min is null or slot_min = $3)
+             union all
+             select 1 from planity_bookings
+             where slot_date = $1 and barber = $2 and status = 'confirmed'
+               and start_min < $3::int + $4::int and end_min > $3::int
+             limit 1`;
 
           // A named barber is checked once here; "peu importe" is checked per
           // candidate inside the loop instead.
           if (v.barber !== "any") {
-            const blocked = await q(blockedSql, [v.date, v.barber, v.slot]);
+            const blocked = await q(blockedSql, [v.date, v.barber, v.slot, cfg.slotMinutes]);
             if ((blocked.rows || []).length) {
               return json({ error: "Ce créneau n'est plus disponible." }, 409);
             }
@@ -1336,7 +1500,7 @@ export default {
 
           for (const barber of candidates) {
             if (v.barber === "any") {
-              const off = await q(blockedSql, [v.date, barber, v.slot]);
+              const off = await q(blockedSql, [v.date, barber, v.slot, cfg.slotMinutes]);
               if ((off.rows || []).length) continue;
             }
 
@@ -1621,8 +1785,13 @@ export default {
           const blocked = await q(
             `select 1 from blocked_slots
              where slot_date = $1 and (barber = $2 or barber = 'ALL')
-               and (slot_min is null or slot_min = $3) limit 1`,
-            [body.date, row.barber, slot]
+               and (slot_min is null or slot_min = $3)
+             union all
+             select 1 from planity_bookings
+             where slot_date = $1 and barber = $2 and status = 'confirmed'
+               and start_min < $3::int + $4::int and end_min > $3::int
+             limit 1`,
+            [body.date, row.barber, slot, cfg.slotMinutes]
           );
           if ((blocked.rows || []).length) return json({ error: "Ce créneau n'est plus disponible." }, 409);
 
@@ -1646,6 +1815,130 @@ export default {
         }
 
         // ── Admin (counter app) ──────────────────────────────────────────
+        // ── Planity sync (called by the Gmail script) ──────────────────────
+        if (path === "/api/planity/ingest") {
+          if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
+          const body = await request.json();
+          if (!env.PLANITY_KEY || String(body.key || "") !== env.PLANITY_KEY) {
+            return json({ error: "Clé Planity invalide." }, 401);
+          }
+          const parsed =
+            parsePlanityEmail(body.subject, String(body.body || "").slice(0, 20000)) ||
+            parsePlanityEmail(body.subject, htmlToText(String(body.html || "").slice(0, 60000)));
+          if (!parsed) return json({ ok: true, ignored: true });
+          await ensureSchema();
+          const cfg = await loadConfig();
+          const msgId = cleanText(body.id, 120) || (await sha256Hex(String(body.subject) + String(body.body))).slice(0, 32);
+
+          if (parsed.cancel) {
+            let cancelled = 0;
+            for (const l of parsed.lines) {
+              const r = await q(
+                `update planity_bookings set status = 'cancelled', cancelled_at = now()
+                 where status = 'confirmed' and slot_date = $1 and start_min = $2
+                   and (phone = $3 or lower(name) = lower($4))
+                 returning id`,
+                [parsed.date, l.start, parsed.phone, parsed.name]
+              );
+              cancelled += (r.rows || []).length;
+            }
+            return json({ ok: true, cancelled });
+          }
+
+          const pr = await q("select name, price, duration from planity_prices order by sort, name");
+          const prices = pr.rows || [];
+          let added = 0;
+          const out = [];
+          for (let i = 0; i < parsed.lines.length; i++) {
+            const l = parsed.lines[i];
+            const barber = mapPlanityBarber(l.barber, cfg.barbers);
+            const match = planityPriceFor(l.label, prices);
+            const price = match && match.price != null ? Number(match.price) : null;
+            const end = l.end > l.start ? l.end : l.start + (match && match.duration ? Number(match.duration) : 30);
+            // The same appointment sent twice (script re-run) is skipped.
+            const dup = await q(
+              `select 1 from planity_bookings where status = 'confirmed' and slot_date = $1
+                 and start_min = $2 and barber = $3 and (phone = $4 or lower(name) = lower($5)) limit 1`,
+              [parsed.date, l.start, barber, parsed.phone, parsed.name]
+            );
+            if ((dup.rows || []).length) continue;
+            const r = await q(
+              `insert into planity_bookings
+                 (id, barber, service, price, slot_date, start_min, end_min, name, phone, email)
+               values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+               on conflict (id) do nothing returning id`,
+              [
+                `${msgId}:${i}`, barber, cleanText(l.label, 120) || "Planity", price,
+                parsed.date, l.start, end, cleanText(parsed.name, 80),
+                cleanText(parsed.phone, 25) || null, cleanText(parsed.email, 120) || null,
+              ]
+            );
+            if ((r.rows || []).length) {
+              added++;
+              out.push({ barber, service: l.label, price, date: parsed.date, time: hhmm(l.start) });
+            }
+          }
+          // Only push for appointments still to come (not when the script
+          // first imports the backlog).
+          const now = shopNow();
+          if (added && !body.quiet && parsed.date >= now.date) {
+            try {
+              const subs = await q("select endpoint from push_subscriptions");
+              const dead = await sendPushes(env, subs.rows || []);
+              for (const e of dead) await q("delete from push_subscriptions where endpoint = $1", [e]);
+            } catch (e) {}
+          }
+          return json({ ok: true, added, bookings: out });
+        }
+
+        // Planity price list, edited from the app's RDV tab.
+        if (path === "/api/admin/planity-prices") {
+          if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
+          const body = await request.json();
+          const denied = requireAdmin(body);
+          if (denied) return json({ error: denied }, 401);
+          await ensureSchema();
+          if (Array.isArray(body.prices)) {
+            const clean = [];
+            for (const p of body.prices.slice(0, 60)) {
+              const name = cleanText(p && p.name, 120);
+              if (!name) continue;
+              const price = p.price === "" || p.price == null ? null : Number(String(p.price).replace(",", "."));
+              if (price != null && (!Number.isFinite(price) || price < 0 || price > 999)) {
+                return json({ error: `Prix invalide pour « ${name} ».` }, 400);
+              }
+              const duration = p.duration === "" || p.duration == null ? null : Math.round(Number(p.duration));
+              if (duration != null && (!Number.isFinite(duration) || duration < 5 || duration > 480)) {
+                return json({ error: `Durée invalide pour « ${name} ».` }, 400);
+              }
+              clean.push({ name, price, duration });
+            }
+            await q("delete from planity_prices");
+            let i = 0;
+            for (const p of clean) {
+              await q(
+                "insert into planity_prices (name, price, duration, sort) values ($1,$2,$3,$4) on conflict (name) do nothing",
+                [p.name, p.price, p.duration, i++]
+              );
+            }
+            // Appointments already imported without a price pick it up now.
+            const pr = await q("select name, price, duration from planity_prices");
+            const missing = await q("select id, service from planity_bookings where price is null and status = 'confirmed'");
+            for (const b of missing.rows || []) {
+              const m = planityPriceFor(b.service, pr.rows || []);
+              if (m && m.price != null) await q("update planity_bookings set price = $2 where id = $1", [b.id, m.price]);
+            }
+          }
+          const r = await q("select name, price, duration from planity_prices order by sort, name");
+          return json({
+            prices: (r.rows || []).map((p) => ({
+              name: p.name,
+              price: p.price == null ? null : Number(p.price),
+              duration: p.duration == null ? null : Number(p.duration),
+            })),
+          });
+        }
+
         if (path === "/api/bookings") {
           const key = url.searchParams.get("key") || "";
           const denied = requireAdmin({ key });
@@ -1670,7 +1963,19 @@ export default {
              where slot_date between $1 and $2 order by slot_date, slot_min`,
             [from, to]
           );
-          return json({ bookings: rows.rows || [], blocked: blocked.rows || [] });
+          const planity = await q(
+            `select id, barber, service, price, slot_date, start_min as slot_min, end_min,
+                    name, phone, email, status, created_at
+             from planity_bookings where slot_date between $1 and $2`,
+            [from, to]
+          );
+          const all = (rows.rows || [])
+            .map((b) => ({ ...b, source: "site" }))
+            .concat((planity.rows || []).map((b) => ({ ...b, note: null, source: "planity" })));
+          all.sort((a, b) =>
+            String(a.slot_date).localeCompare(String(b.slot_date)) || Number(a.slot_min) - Number(b.slot_min)
+          );
+          return json({ bookings: all, blocked: blocked.rows || [] });
         }
 
         // ── /admin panel: shop configuration ─────────────────────────────

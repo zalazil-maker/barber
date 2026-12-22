@@ -1,4 +1,4 @@
-const CACHE = "barber-v29";
+const CACHE = "barber-v30";
 const ASSETS = [
   "./",
   "./index.html",
@@ -84,7 +84,9 @@ async function latestBookingText() {
   const time =
     String(Math.floor(mins / 60)).padStart(2, "0") + "h" + String(mins % 60).padStart(2, "0");
   const service = SERVICE_LABELS[b.service] || b.service;
-  return `${b.name} — ${b.slot_date} à ${time}\n${service} avec ${b.barber} · ${Number(b.price).toFixed(2)}€`;
+  const price = b.price == null || b.price === "" ? "" : ` · ${Number(b.price).toFixed(2)}€`;
+  const src = b.source === "planity" ? " (Planity)" : "";
+  return `${b.name}${src} — ${b.slot_date} à ${time}\n${service} avec ${b.barber}${price}`;
 }
 
 self.addEventListener("push", (e) => {
