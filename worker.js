@@ -130,6 +130,7 @@ let eventsColumnsReady = false;
 // The schema setup (~35 statements) only needs to run once per Worker
 // isolate, not on every request. A fresh deploy starts fresh isolates, so new
 // defaults added to the constants above still land on the next deploy.
+const SCHEMA_VERSION = "2026-12-22b";
 let schemaPromise = null;
 
 // Small in-memory cache, per isolate. Cleared on every write that could change
@@ -780,7 +781,38 @@ export default {
     // Creates the booking tables on first use so there is no manual SQL step.
     // The partial unique index is what actually makes double-booking
     // impossible, even if two customers tap "confirmer" at the same instant.
+    // Cloudflare allows 50 outbound calls per request and every query is one,
+    // so the setup below must stay well under that. It runs in full only when
+    // SCHEMA_VERSION changes; otherwise a cold start costs a single query.
+    // Bump SCHEMA_VERSION whenever the setup or the default lists change.
     async function runSchema() {
+      try {
+        const v = await q("select value from settings where key = 'schema_version'");
+        if ((v.rows || [])[0]?.value === SCHEMA_VERSION) return;
+      } catch (e) {
+        // Fresh database (no settings table yet): run the full setup.
+      }
+      await migrateSchema();
+      await q(
+        `insert into settings (key, value) values ('schema_version', $1)
+         on conflict (key) do update set value = excluded.value`,
+        [SCHEMA_VERSION]
+      );
+    }
+
+    // A text[] parameter in Postgres' own literal form ({"a","b"}), which
+    // Neon's HTTP endpoint accepts like any other string.
+    const pgArray = (list) => "{" + list.map((v) => '"' + String(v).replace(/["\\]/g, "\\$&") + '"').join(",") + "}";
+
+    // One multi-row insert instead of one query per row.
+    function insertRows(table, cols, rows, suffix) {
+      if (!rows.length) return Promise.resolve({ rows: [] });
+      const params = [];
+      const tuples = rows.map((r) => "(" + r.map((v) => { params.push(v); return "$" + params.length; }).join(",") + ")");
+      return q(`insert into ${table} (${cols}) values ${tuples.join(",")} ${suffix}`, params);
+    }
+
+    async function migrateSchema() {
       await q(
         `create table if not exists bookings (
            id text primary key,
@@ -868,13 +900,11 @@ export default {
          )`
       );
 
-      for (const p of DEFAULT_PRODUCTS) {
-        await q(
-          `insert into products (id,label,brand,description,image,price,sort)
-           values ($1,$2,$3,$4,$5,$6,$7) on conflict (id) do nothing`,
-          [p.id, p.label, p.brand, p.description, p.image, p.price ?? null, p.sort]
-        );
-      }
+      await insertRows(
+        "products", "id,label,brand,description,image,price,sort",
+        DEFAULT_PRODUCTS.map((p) => [p.id, p.label, p.brand, p.description, p.image, p.price ?? null, p.sort]),
+        "on conflict (id) do nothing"
+      );
 
       await q(
         `create table if not exists media (
@@ -892,40 +922,36 @@ export default {
        // nothing` keeps existing edits — this is only a top-up, so a price
        // the owner changed via /admin is not clobbered. Runs every startup
        // so a new default added later actually lands.
-      let i = 0;
-      for (const s of DEFAULT_SERVICES) {
-        await q(
-          `insert into services (id,label,price,planity,duration,icon,description,image,sort)
-           values ($1,$2,$3,$4,$5,$6,$7,$8,$9) on conflict (id) do nothing`,
-          [s.id, s.label, s.price, s.planity, s.duration, s.icon, s.description, s.image || null, i++]
-        );
-      }
+      await insertRows(
+        "services", "id,label,price,planity,duration,icon,description,image,sort",
+        DEFAULT_SERVICES.map((s, i) => [s.id, s.label, s.price, s.planity, s.duration, s.icon, s.description, s.image || null, i]),
+        "on conflict (id) do nothing"
+      );
       // Backfill the image on rows seeded before that column existed — only
       // when the current value is null, so a photo set from /admin is kept.
-      for (const s of DEFAULT_SERVICES) {
-        if (s.image) {
+      {
+        const withImage = DEFAULT_SERVICES.filter((x) => x.image);
+        if (withImage.length) {
           await q(
-            "update services set image = $2 where id = $1 and image is null",
-            [s.id, s.image]
+            `update services s set image = v.image
+             from unnest($1::text[], $2::text[]) as v(id, image)
+             where s.id = v.id and s.image is null`,
+            [pgArray(withImage.map((x) => x.id)), pgArray(withImage.map((x) => x.image))]
           );
         }
       }
       // Retire services that used to be defaults but aren't offered anymore.
       // Soft-delete so past bookings still resolve their label.
-      for (const id of RETIRED_SERVICE_IDS) {
-        await q("update services set active=false where id=$1 and active=true", [id]);
+      if (RETIRED_SERVICE_IDS.length) {
+        await q("update services set active=false where id = any($1::text[]) and active=true", [pgArray(RETIRED_SERVICE_IDS)]);
       }
       // Same top-up pattern as services: insert any missing default without
        // overwriting an existing row.
-      {
-        let i = 0;
-        for (const b of DEFAULT_BARBERS) {
-          await q(
-            "insert into barbers (id,name,sort) values ($1,$2,$3) on conflict (id) do nothing",
-            [b, b, i++]
-          );
-        }
-      }
+      await insertRows(
+        "barbers", "id,name,sort",
+        DEFAULT_BARBERS.map((b, i) => [b, b, i]),
+        "on conflict (id) do nothing"
+      );
 
       // Records when the pre-appointment promo went out, so the cron handler
       // sends it exactly once per booking.
@@ -990,13 +1016,11 @@ export default {
       );
       const pp = await q("select count(*)::int as n from planity_prices");
       if (!Number((pp.rows || [{}])[0]?.n || 0)) {
-        let i = 0;
-        for (const p of PLANITY_PRICES_SEED) {
-          await q(
-            "insert into planity_prices (name, price, duration, sort) values ($1,$2,$3,$4) on conflict do nothing",
-            [p.name, p.price, p.duration, i++]
-          );
-        }
+        await insertRows(
+          "planity_prices", "name,price,duration,sort",
+          PLANITY_PRICES_SEED.map((p, i) => [p.name, p.price, p.duration, i]),
+          "on conflict do nothing"
+        );
       }
       // Lists seeded by the first version (child cut without a price) get
       // the prices from the Planity admin page.
