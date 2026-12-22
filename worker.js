@@ -451,7 +451,8 @@ const PLANITY_PRICES_SEED = [
   { name: "Visage Transformation + Barbe", price: 14.99, duration: 20 },
   { name: "Le traitement complet !", price: 35.99, duration: 60 },
   { name: "Coupe + Barbe + Soin Visage 2 produit Offre limitée Noël !", price: 22.99, duration: 45 },
-  { name: "Coupe Enfant -10 ans", price: null, duration: 30 },
+  { name: "Coupe Enfant -10 ans", price: 14.99, duration: 30 },
+  { name: "Épilation Visage à la Cire", price: 10.99, duration: 20 },
 ];
 
 // Lower-case, no accents, no emoji or punctuation (except +), single spaces.
@@ -996,6 +997,15 @@ export default {
             [p.name, p.price, p.duration, i++]
           );
         }
+      }
+      // Lists seeded by the first version (child cut without a price) get
+      // the prices from the Planity admin page.
+      const kid = await q("update planity_prices set price = 14.99 where name = 'Coupe Enfant -10 ans' and price is null returning name");
+      if ((kid.rows || []).length) {
+        await q(
+          "insert into planity_prices (name, price, duration, sort) values ('Épilation Visage à la Cire', 10.99, 20, 99) on conflict do nothing"
+        );
+        await q("update planity_bookings set price = 14.99 where price is null and service ilike 'Coupe Enfant%'");
       }
     }
 
