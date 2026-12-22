@@ -485,6 +485,8 @@ header h1 {
 .pay-box .label { font-size: 13px; font-weight: 600; letter-spacing: 0.02em; color: rgb(var(--c)); }
 .pay-box.esp { --c: 52, 211, 153; }
 .pay-box.cb { --c: 96, 165, 250; }
+.pay-box.ligne { --c: 167, 139, 250; grid-column: 1 / -1; aspect-ratio: auto; padding: 18px 12px; font-size: 26px; }
+.online-val { color: #c4b5fd; }
 
 /* ── Segmented filters (pills) ──────────────────────────── */
 .pills {
@@ -633,6 +635,7 @@ header h1 {
 }
 .entry .pay.ESP { background: rgba(52, 211, 153, 0.14); color: #6ee7b7; }
 .entry .pay.CB { background: rgba(96, 165, 250, 0.15); color: #93c5fd; }
+.entry .pay.LIGNE { background: rgba(167, 139, 250, 0.15); color: #c4b5fd; }
 .coupon-tag { background: rgba(52, 211, 153, 0.14); color: #6ee7b7; }
 .rdv-tag { background: rgba(251, 146, 60, 0.15); color: #fdba74; }
 

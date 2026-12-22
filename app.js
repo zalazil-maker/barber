@@ -472,6 +472,7 @@ function buildWeeklyReport() {
   const sum = (arr, f) => arr.reduce((s, x) => s + f(x), 0);
   const cash = (arr) => arr.filter((e) => e.method === "ESP");
   const card = (arr) => arr.filter((e) => e.method === "CB");
+  const online = (arr) => arr.filter((e) => e.method === "LIGNE");
 
   const haircutGross = sum(entries, (e) => e.amount);
   const productsTotal = sum(products, (e) => e.amount);
@@ -483,6 +484,7 @@ function buildWeeklyReport() {
     gross: haircutGross + productsTotal,
     cash: sum(cash(entries), (e) => e.amount),
     card: sum(card(entries), (e) => e.amount),
+    online: sum(online(entries), (e) => e.amount),
     expensesTotal: sum(expenses, (e) => e.amount),
     acomptesTotal: sum(acomptes, (e) => e.amount),
   };
@@ -522,6 +524,7 @@ function buildWeeklyReport() {
       productCount: bP.length,
       cash: sum(cash(bE), (e) => e.amount),
       card: sum(card(bE), (e) => e.amount),
+      online: sum(online(bE), (e) => e.amount),
       coupons: bE.filter((e) => e.coupon).length,
       rdvs: bE.filter((e) => e.rdv).length,
       acomptes: acompteTotal,
@@ -562,6 +565,7 @@ function buildMonthlyReport() {
   const sum = (arr, f) => arr.reduce((s, x) => s + f(x), 0);
   const cash = (arr) => arr.filter((e) => e.method === "ESP");
   const card = (arr) => arr.filter((e) => e.method === "CB");
+  const online = (arr) => arr.filter((e) => e.method === "LIGNE");
 
   const haircutGross = sum(entries, (e) => e.amount);
   const productsTotal = sum(products, (e) => e.amount);
@@ -573,6 +577,7 @@ function buildMonthlyReport() {
     gross: haircutGross + productsTotal,
     cash: sum(cash(entries), (e) => e.amount),
     card: sum(card(entries), (e) => e.amount),
+    online: sum(online(entries), (e) => e.amount),
     expensesTotal: sum(expenses, (e) => e.amount),
     acomptesTotal: sum(acomptes, (e) => e.amount),
   };
@@ -598,7 +603,8 @@ function buildMonthlyReport() {
       cash: wCash,
       card: wCard,
       products: wProd,
-      total: wCash + wCard + wProd,
+      online: sum(online(wE), (e) => e.amount),
+      total: sum(wE, (e) => e.amount) + wProd,
     });
     cursor = wEnd;
   }
@@ -621,6 +627,7 @@ function buildMonthlyReport() {
       productCount: bP.length,
       cash: sum(cash(bE), (e) => e.amount),
       card: sum(card(bE), (e) => e.amount),
+      online: sum(online(bE), (e) => e.amount),
       coupons: bE.filter((e) => e.coupon).length,
       rdvs: bE.filter((e) => e.rdv).length,
       acomptes: acompteTotal,
@@ -693,6 +700,7 @@ function generateMonthlyPDF() {
     ["Haircut revenue", money(r.totals.haircutGross)],
     ["    Cash (ESP)", money(r.totals.cash)],
     ["    Card (CB)", money(r.totals.card)],
+    ...(r.totals.online ? [["    Paid online (Planity / website)", money(r.totals.online)]] : []),
     ["Products sold", `${r.totals.productsCount}  (${money(r.totals.productsTotal)})`],
     ["Gross revenue (haircuts + products)", money(r.totals.gross)],
     ["Acomptes (advances to barbers)", `- ${money(r.totals.acomptesTotal)}`],
@@ -754,6 +762,7 @@ function generateMonthlyPDF() {
       ["Haircut revenue (their share base)", money(s.haircutGross)],
       ["    Cash", money(s.cash)],
       ["    Card", money(s.card)],
+      ...(s.online ? [["    Paid online", money(s.online)]] : []),
       ["Products sold (100% to house)", `${s.productCount}  (${money(s.products)})`],
       ["Coupons (−20%) used", `${s.coupons}`],
       ["RDV (−10%) used", `${s.rdvs}`],
@@ -871,6 +880,7 @@ function generateWeeklyPDF() {
     ["Haircut revenue", money(r.totals.haircutGross)],
     ["    Cash (ESP)", money(r.totals.cash)],
     ["    Card (CB)", money(r.totals.card)],
+    ...(r.totals.online ? [["    Paid online (Planity / website)", money(r.totals.online)]] : []),
     ["Products sold", `${r.totals.productsCount}  (${money(r.totals.productsTotal)})`],
     ["Gross revenue (haircuts + products)", money(r.totals.gross)],
     ["Expenses (Dépenses)", `- ${money(r.totals.expensesTotal)}`],
@@ -931,6 +941,7 @@ function generateWeeklyPDF() {
       ["Haircut revenue (their share base)", money(s.haircutGross)],
       ["    Cash", money(s.cash)],
       ["    Card", money(s.card)],
+      ...(s.online ? [["    Paid online", money(s.online)]] : []),
       ["Products sold (100% to house)", `${s.productCount}  (${money(s.products)})`],
       ["Coupons (−20%) used", `${s.coupons}`],
       ["RDV (−10%) used", `${s.rdvs}`],
@@ -1233,6 +1244,9 @@ function renderRegister() {
         </button>
         <button class="pay-box cb" data-action="pay" data-method="CB">
           CB<span class="label">Card</span>
+        </button>
+        <button class="pay-box ligne" data-action="pay" data-method="LIGNE">
+          EN LIGNE<span class="label">Already paid on Planity / website</span>
         </button>
       </div>
     </div>`;
@@ -1852,6 +1866,8 @@ function renderCaisse() {
   const cbEntries = dayEntries.filter((e) => e.method === "CB");
   const espTotal = espEntries.reduce((s, e) => s + e.amount, 0);
   const cbTotal = cbEntries.reduce((s, e) => s + e.amount, 0);
+  const onlineEntries = dayEntries.filter((e) => e.method === "LIGNE");
+  const onlineTotal = onlineEntries.reduce((s, e) => s + e.amount, 0);
 
   // Compute already-counted totals so the header can show reconciliation progress live
   const billsNow = caisseLoadBills(barber, iso);
@@ -1879,6 +1895,7 @@ function renderCaisse() {
     <h3>${barber} — ${dayHeading}</h3>
     <div class="row"><span class="label">Cash (ESP) · ${espEntries.length}</span><span class="value" id="hdr-esp">${espStatusHtml(countedNow)}</span></div>
     <div class="row"><span class="label">Card (CB) · ${cbEntries.length}</span><span class="value" id="hdr-cb">${cbStatusHtml(tickedNow)}</span></div>
+    ${onlineEntries.length ? `<div class="row"><span class="label">Paid online · ${onlineEntries.length}</span><span class="value"><span class="mini-status">${onlineTotal}€ · not in drawer or terminal</span></span></div>` : ""}
     <div class="row total"><span class="label">Day total (haircuts + products)</span><span class="value">${dayTotal}€</span></div>
     <div class="row"><span class="label">Reconciled so far</span><span class="value" id="hdr-recon">${reconciledNow}€ / ${dayTotal}€</span></div>
     <div class="caisse-diff ${dayMatched ? "match" : ""}" id="hdr-day-status" style="margin-top:10px">
@@ -2072,7 +2089,7 @@ function renderStats() {
   const displayBarbers = barbersForRange(week.start, week.end);
   const stats = {};
   for (const b of displayBarbers) {
-    stats[b] = { count: 0, esp: 0, cb: 0, total: 0, coupons: 0, rdvs: 0, acomptes: 0, products: 0 };
+    stats[b] = { count: 0, esp: 0, cb: 0, online: 0, total: 0, coupons: 0, rdvs: 0, acomptes: 0, products: 0 };
   }
   for (const e of weekEntries) {
     if (!stats[e.barber]) continue;
@@ -2081,6 +2098,7 @@ function renderStats() {
     if (e.coupon) stats[e.barber].coupons++;
     if (e.rdv) stats[e.barber].rdvs++;
     if (e.method === "ESP") stats[e.barber].esp += e.amount;
+    else if (e.method === "LIGNE") stats[e.barber].online += e.amount;
     else stats[e.barber].cb += e.amount;
   }
   for (const a of weekAcomptes) {
@@ -2134,6 +2152,7 @@ function renderStats() {
       <div class="row"><span class="label">Customers</span><span class="value">${s.count}</span></div>
       <div class="row"><span class="label">Cash (ESP)</span><span class="value">${s.esp}€</span></div>
       <div class="row"><span class="label">Card (CB)</span><span class="value">${s.cb}€</span></div>
+      ${s.online ? `<div class="row"><span class="label">Paid online</span><span class="value online-val">${s.online}€</span></div>` : ""}
       <div class="row"><span class="label">Coupons (−20%)</span><span class="value">${s.coupons}</span></div>
       <div class="row"><span class="label">RDV (−10%)</span><span class="value rdv-val">${s.rdvs}</span></div>
       <div class="row total"><span class="label">Haircut total</span><span class="value">${s.total}€</span></div>
@@ -2377,6 +2396,7 @@ function computeBucket(start, end, barberFilter) {
   const products = state.data.products.filter(sel);
   const cash = entries.filter((e) => e.method === "ESP");
   const card = entries.filter((e) => e.method === "CB");
+  const onlineTotal = entries.filter((e) => e.method === "LIGNE").reduce((s, e) => s + e.amount, 0);
   const haircutRevenue = entries.reduce((s, e) => s + e.amount, 0);
   const productsTotal = products.reduce((s, e) => s + e.amount, 0);
   const revenue = haircutRevenue + productsTotal;
@@ -2396,6 +2416,7 @@ function computeBucket(start, end, barberFilter) {
     productCount: products.length,
     cash: cashTotal,
     card: cardTotal,
+    online: onlineTotal,
     coupons,
     rdvs,
     acomptes: acompteTotal,
