@@ -19,7 +19,9 @@ const KEEP_IDS = 350; // processed email ids to remember (script storage is limi
 /** Run once: imports the upcoming Planity appointments and starts the
  *  every-minute check. Safe to run again (it never creates two timers). */
 function setup() {
-  if (PLANITY_KEY === "COLLEZ_VOTRE_CLE_ICI" || PLANITY_KEY.length < 12) {
+  // Checks for the placeholder word, not the whole placeholder, so a
+  // find-and-replace of the placeholder can't turn this into "always fail".
+  if (PLANITY_KEY.length < 12 || /COLLEZ/.test(PLANITY_KEY)) {
     throw new Error("Collez d'abord votre clé Planity en haut du script (ligne PLANITY_KEY).");
   }
   ScriptApp.getProjectTriggers()
