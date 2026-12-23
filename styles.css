@@ -1168,3 +1168,4 @@ header h1 {
 .who-sub { margin-top: 6px; font-size: 14px; color: var(--text-2, #c9c1b4); }
 .rdv-card .rdv-edit { flex-basis: 100%; margin-top: 2px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.08); }
 .rdv-card:has(.rdv-edit) { flex-wrap: wrap; }
+.rdv-paid-change { font-size: 11px; font-weight: 600; color: #a8a29e; text-decoration: underline; margin-top: 2px; }

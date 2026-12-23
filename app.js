@@ -1956,7 +1956,7 @@ function renderRDV() {
                       : hasPrice
                         ? `<s>${Number(b.price).toFixed(2)}€</s><span class="rdv-left">reste ${Math.max(0, Number(b.price) - pre).toFixed(2)}€</span>`
                         : `<span class="rdv-left">${pre.toFixed(2)}€ payés en ligne</span>`
-                  }</button>`
+                  }<span class="rdv-paid-change">${t.paidEdit === b.id ? "fermer" : "changer le paiement en ligne"}</span></button>`
                 : `<span class="rdv-price">${hasPrice ? Number(b.price).toFixed(2) + "€" : "prix ?"}</span>`}
             </div>
             <div class="rdv-line2">
