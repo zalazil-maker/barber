@@ -491,17 +491,35 @@ function parsePlanityEmail(subject, body) {
   const last = field("Nom");
   const toMin = (h, m) => Number(h) * 60 + Number(m);
   const lines = [];
+  // Long service names get wrapped onto a second line in the text version
+  // of the email: glue a "- service" line to its continuation lines until
+  // it holds the "de HH:MM à HH:MM" part (and a wrapped "avec Momo").
+  const timeRe = /\bde\s+\d{1,2}:\d{2}\s+[àa]\s+\d{1,2}:\d{2}/;
+  const joined = [];
+  for (const ln of text.split("\n")) {
+    const last = joined.length - 1;
+    const open = last >= 0 && /^\s*-\s/.test(joined[last]);
+    if (open && ln.trim() && !/^\s*-\s/.test(ln) &&
+        (!timeRe.test(joined[last]) || (/^\s*avec\s/i.test(ln) && !/\savec\s/i.test(joined[last])))) {
+      joined[last] += " " + ln.trim();
+    } else {
+      joined.push(ln);
+    }
+  }
+  const services = joined.join("\n");
   const re = /^\s*-\s*(.+?)\s+de\s+(\d{1,2}):(\d{2})\s+[àa]\s+(\d{1,2}):(\d{2})(?:\s*\([^)]*\))?(?:\s+avec\s+(.+?))?\s*$/gm;
   let m;
-  while ((m = re.exec(text))) {
-    lines.push({ label: m[1].trim(), start: toMin(m[2], m[3]), end: toMin(m[4], m[5]), barber: (m[6] || "").trim() });
+  while ((m = re.exec(services))) {
+    lines.push({ label: m[1].replace(/\s+/g, " ").trim(), start: toMin(m[2], m[3]), end: toMin(m[4], m[5]), barber: (m[6] || "").trim() });
   }
   if (!lines.length) {
     const t = subj.match(/de\s+(\d{1,2}):(\d{2})\s+[àa]\s+(\d{1,2}):(\d{2})/);
     if (!t) return null;
     lines.push({ label: "Planity", start: toMin(t[1], t[2]), end: toMin(t[3], t[4]), barber: "" });
   }
+  const fallback = lines.length === 1 && lines[0].label === "Planity" && !lines[0].barber;
   return {
+    fallback,
     cancel: /^RDV\s+annul/i.test(subj),
     date,
     name: `${first} ${last}`.trim() || "Client Planity",
@@ -1864,9 +1882,12 @@ export default {
           if (!env.PLANITY_KEY || String(body.key || "") !== env.PLANITY_KEY) {
             return json({ error: "Clé Planity invalide." }, 401);
           }
-          const parsed =
-            parsePlanityEmail(body.subject, String(body.body || "").slice(0, 20000)) ||
-            parsePlanityEmail(body.subject, htmlToText(String(body.html || "").slice(0, 60000)));
+          const fromText = parsePlanityEmail(body.subject, String(body.body || "").slice(0, 20000));
+          const fromHtml =
+            !fromText || fromText.fallback || fromText.lines.some((l) => !l.barber)
+              ? parsePlanityEmail(body.subject, htmlToText(String(body.html || "").slice(0, 60000)))
+              : null;
+          const parsed = fromHtml && (!fromText || !fromHtml.fallback) ? fromHtml : fromText;
           if (!parsed) return json({ ok: true, ignored: true });
           await ensureSchema();
           const cfg = await loadConfig();
@@ -1908,7 +1929,12 @@ export default {
               `insert into planity_bookings
                  (id, barber, service, price, slot_date, start_min, end_min, name, phone, email)
                values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-               on conflict (id) do nothing returning id`,
+               on conflict (id) do update set
+                 barber = excluded.barber, service = excluded.service,
+                 price = coalesce(excluded.price, planity_bookings.price),
+                 start_min = excluded.start_min, end_min = excluded.end_min,
+                 status = 'confirmed', cancelled_at = null
+               returning id`,
               [
                 `${msgId}:${i}`, barber, cleanText(l.label, 120) || "Planity", price,
                 parsed.date, l.start, end, cleanText(parsed.name, 80),

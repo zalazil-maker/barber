@@ -92,6 +92,7 @@ const state = {
     addOpen: false, // "+ Ajouter un RDV" form (clients who book by phone)
     addBusy: false,
     addError: "",
+    paidEdit: null, // booking id whose "Payé en ligne" buttons are reopened
   },
   // Set when Encaisser is tapped in the RDV tab: the booking being paid.
   rdvPay: null, // { barber, price, prepaid, name } or null
@@ -1837,7 +1838,15 @@ function renderRDV() {
               ${isPlanity ? `<span class="rdv-src-planity">Planity</span>` : ""}
               ${isDirect ? `<span class="rdv-src-direct">Direct</span>` : ""}
               <span class="rdv-service">${esc(SERVICE_LABELS[b.service] || b.service)}</span>
-              <span class="rdv-price">${hasPrice ? Number(b.price).toFixed(2) + "€" : "prix ?"}</span>
+              ${isExt && pre > 0
+                ? `<button class="rdv-price paid-set" data-action="ext-paid-edit" data-id="${esc(b.id)}">${
+                    full
+                      ? `<s>${Number(b.price).toFixed(2)}€</s><span class="rdv-left ok">Payé en ligne ✓</span>`
+                      : hasPrice
+                        ? `<s>${Number(b.price).toFixed(2)}€</s><span class="rdv-left">reste ${Math.max(0, Number(b.price) - pre).toFixed(2)}€</span>`
+                        : `<span class="rdv-left">${pre.toFixed(2)}€ payés en ligne</span>`
+                  }</button>`
+                : `<span class="rdv-price">${hasPrice ? Number(b.price).toFixed(2) + "€" : "prix ?"}</span>`}
             </div>
             <div class="rdv-line2">
               <span class="rdv-name">${esc(b.name)}</span>
@@ -1858,7 +1867,7 @@ function renderRDV() {
               : ""}
             ${isPlanity ? "" : `<button class="rdv-btn danger" data-action="${isDirect ? "ext-cancel" : "rdv-cancel"}" data-id="${esc(b.id)}">Annuler</button>`}
           </div>
-            ${isExt ? `<div class="rdv-paid">
+            ${isExt && (!pre || t.paidEdit === b.id) ? `<div class="rdv-paid">
               <span class="rdv-paid-label">Payé en ligne :</span>
               <button class="rdv-chip ${!pre ? "on" : ""}" data-action="ext-paid" data-id="${esc(b.id)}" data-v="0">Rien</button>
               <button class="rdv-chip ${pre && !full ? "on" : ""}" data-action="ext-paid" data-id="${esc(b.id)}" data-v="ask" data-price="${hasPrice ? esc(b.price) : ""}">${pre && !full ? `Acompte ${pre.toFixed(2)}€` : "Acompte"}</button>
@@ -3415,9 +3424,16 @@ function handleAction(action, data) {
         v = Number(String(a).replace(",", "."));
       }
       if (!(v >= 0)) { alert("Montant invalide."); return; }
+      state.rdvTab.paidEdit = null;
       rdvAdmin({ op: "ext-paid", id: data.id, prepaid: v })
         .then(() => loadRDV(true))
         .catch((err) => { state.rdvTab.error = String(err.message || err); render(); });
+      break;
+    }
+    case "ext-paid-edit": {
+      const t = state.rdvTab;
+      t.paidEdit = t.paidEdit === data.id ? null : data.id;
+      render();
       break;
     }
     case "ext-cancel": {

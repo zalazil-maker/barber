@@ -49,6 +49,14 @@ function stop() {
   Logger.log("Synchro arrêtée.");
 }
 
+/** Sends the last 3 days of Planity emails again, without notifications.
+ *  Bookings that were read wrongly get fixed; the others are left alone. */
+function renvoyer() {
+  PropertiesService.getScriptProperties().deleteProperty("done");
+  const n = run_(SEARCH + " newer_than:3d", true);
+  Logger.log("Renvoi terminé : " + n + " email(s) Planity renvoyés.");
+}
+
 function run_(query, quiet) {
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(5000)) return 0;

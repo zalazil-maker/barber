@@ -1151,3 +1151,8 @@ header h1 {
   letter-spacing: 0.06em; text-transform: uppercase; color: var(--gold-hi); }
 .rdv-card:has(.rdv-paid) { flex-wrap: wrap; }
 .rdv-card .rdv-paid { flex-basis: 100%; margin-top: 2px; padding-top: 10px; border-top: 1px solid rgba(255,255,255,0.08); }
+.rdv-price.paid-set { display: inline-flex; flex-direction: column; align-items: flex-end; gap: 1px; background: none;
+  border: 0; padding: 0; cursor: pointer; font: inherit; line-height: 1.15; }
+.rdv-price.paid-set s { font-size: 13px; font-weight: 600; color: #8f877b; text-decoration-thickness: 2px; }
+.rdv-left { font-size: 16px; font-weight: 800; color: #fbbf24; white-space: nowrap; }
+.rdv-left.ok { color: #34d399; font-size: 14px; }
