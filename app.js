@@ -354,6 +354,8 @@ const TYPING_FIELDS = ["camp-subject", "camp-message", "camp-test-to", "rdv-key-
 function isMidEntry() {
   const ae = typeof document !== "undefined" ? document.activeElement : null;
   if (ae && TYPING_FIELDS.includes(ae.id)) return true;
+  // The "Ajouter un RDV" form is open: background syncs must not redraw it.
+  if (state.tab === "rdv" && state.rdvTab.addOpen) return true;
   return (
     state.tab === "register" &&
     ["amount", "payment", "expense-amount", "product-amount", "product-payment", "acompte-amount"].includes(state.view)
@@ -1815,19 +1817,22 @@ function renderAddRdv() {
     return `<button class="rdv-btn wide add-rdv" data-action="ext-open">+ Ajouter un RDV (téléphone, message…)</button>`;
   }
   const list = t.prices || [];
+  const dr = t.addDraft || {};
+  const val = (k) => esc(dr[k] == null ? "" : dr[k]);
+  const sel = (k, v) => (String(dr[k]) === String(v) ? " selected" : "");
   return `<div class="rdv-add">
     <div class="rdv-section-title">Nouveau RDV · ${esc(rdvDayLabel())} ${esc(rdvDateISO())}</div>
     <div class="rdv-add-grid">
-      <label>Barbier<select id="ext-barber">${SITE_BARBERS.map((b) => `<option>${esc(b)}</option>`).join("")}</select></label>
-      <label>Heure<input id="ext-time" type="time" step="300" value="10:00"></label>
+      <label>Barbier<select id="ext-barber">${SITE_BARBERS.map((b) => `<option${sel("barber", b)}>${esc(b)}</option>`).join("")}</select></label>
+      <label>Heure<input id="ext-time" type="time" step="300" value="${dr.time == null ? "10:00" : val("time")}"></label>
       <label class="span2">Prestation<select id="ext-service">
-        ${list.map((p, i) => `<option value="${i}">${esc(p.name)}${p.price != null && p.price !== "" ? ` · ${Number(p.price).toFixed(2)}€` : ""}</option>`).join("")}
-        <option value="other">Autre…</option>
+        ${list.map((p, i) => `<option value="${i}"${sel("service", i)}>${esc(p.name)}${p.price != null && p.price !== "" ? ` · ${Number(p.price).toFixed(2)}€` : ""}</option>`).join("")}
+        <option value="other"${sel("service", "other")}>Autre…</option>
       </select></label>
-      <label>Prix € <small>(vide = prix de la liste)</small><input id="ext-price" inputmode="decimal" placeholder="auto"></label>
-      <label>Durée min <small>(vide = auto)</small><input id="ext-duration" inputmode="numeric" placeholder="auto"></label>
-      <label>Nom du client<input id="ext-name" autocomplete="off"></label>
-      <label>Téléphone<input id="ext-phone" inputmode="tel" autocomplete="off"></label>
+      <label>Prix € <small>(vide = prix de la liste)</small><input id="ext-price" inputmode="decimal" placeholder="auto" value="${val("price")}"></label>
+      <label>Durée min <small>(vide = auto)</small><input id="ext-duration" inputmode="numeric" placeholder="auto" value="${val("duration")}"></label>
+      <label>Nom du client<input id="ext-name" autocomplete="off" value="${val("name")}"></label>
+      <label>Téléphone<input id="ext-phone" inputmode="tel" autocomplete="off" value="${val("phone")}"></label>
     </div>
     ${t.addError ? `<div class="rdv-error">${esc(t.addError)}</div>` : ""}
     <div class="rdv-add-actions">
@@ -3468,6 +3473,7 @@ function handleAction(action, data) {
       const t = state.rdvTab;
       t.addOpen = true;
       t.addError = "";
+      t.addDraft = {};
       render();
       if (!t.prices) {
         planityPricesCall()
@@ -3479,6 +3485,7 @@ function handleAction(action, data) {
     }
     case "ext-close":
       state.rdvTab.addOpen = false;
+      state.rdvTab.addDraft = {};
       render();
       break;
     case "ext-save": {
@@ -3490,6 +3497,7 @@ function handleAction(action, data) {
         rdvAdmin({ op: "ext-add", ...f, force })
           .then(() => {
             t.addOpen = false;
+            t.addDraft = {};
             t.addError = "";
             showToast(`RDV ajouté · ${f.barber} ${slotHHMM(f.start)} · créneau bloqué sur le site`);
             loadRDV(true);
@@ -3947,6 +3955,17 @@ syncNow();
 //    don't need remote updates, and every save already triggers an immediate sync).
 //  * Every 60s. Visibility change, tab switch to Stats/Caisse/Analytics,
 //    mutations, and the "online" event all still trigger syncs immediately.
+// Remember what is typed in the "Ajouter un RDV" form, so any redraw
+// (a refresh, another phone's change) puts it back.
+for (const type of ["input", "change"]) {
+  document.addEventListener(type, (ev) => {
+    const id = ev.target && ev.target.id;
+    if (!id || !id.startsWith("ext-")) return;
+    const t = state.rdvTab;
+    t.addDraft = t.addDraft || {};
+    t.addDraft[id.slice(4)] = ev.target.value;
+  });
+}
 setInterval(() => {
   if (document.hidden) return;
   if (state.tab === "register") return;
