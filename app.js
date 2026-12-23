@@ -1111,8 +1111,12 @@ function renderRegister() {
     const r = state.rdvPay;
     return `<div class="screen">
       <button class="back-btn" data-action="rdv-who-back">&larr; RDV</button>
-      <h2>Qui a fait le client ?</h2>
-      <p class="rdv-hint">${esc(r.name || "Client")} · réservé avec <b>${esc(r.barber)}</b>${r.price !== "" ? ` · ${Number(r.price).toFixed(2)}€` : ""}</p>
+      <div class="who-ask">
+        <div class="who-q">Qui a coiffé <b>${esc(r.name || "ce client")}</b> ?</div>
+        <div class="who-sub">Réservé avec ${esc(r.barber)}${r.price !== "" ? ` · ${Number(r.price).toFixed(2)}€` : ""} — touchez le barbier qui l'a vraiment fait${
+          Number(r.prepaid) > 0 && (r.price === "" || Math.round(Number(r.price)) - Number(r.prepaid) < 1) ? " (déjà tout payé en ligne : c'est enregistré tout de suite)" : ""
+        }</div>
+      </div>
       <div class="barbers">${BARBERS.map(
         (b) => `<button class="barber-box ${barberColorClass(b)}${b === r.barber ? " booked" : ""}" data-action="rdv-who" data-barber="${b}">${b}${b === r.barber ? `<span class="label">réservé</span>` : ""}</button>`
       ).join("")}</div>
