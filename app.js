@@ -1567,6 +1567,16 @@ function syncPrepaidEvent(b, v) {
   });
 }
 
+// A sale made from an RDV card carries the booking id ("rdv:<id>:<n>"),
+// so an encaissement tapped by mistake can be undone from the card.
+function rdvSaleId(bookingId) {
+  return "rdv:" + bookingId + ":" + Date.now().toString(36);
+}
+function rdvSaleEvent(bookingId) {
+  const pfx = "rdv:" + bookingId + ":";
+  return state.events.find((e) => !e.deleted_at && String(e.id).startsWith(pfx));
+}
+
 // "12€" or "11.50€": whole euros without decimals.
 function euros(n) {
   const v = Math.round(Number(n) * 100) / 100;
@@ -1928,7 +1938,7 @@ function renderRDV() {
           </div>
           <div class="rdv-actions">
             ${b.cashed_at
-              ? `<span class="rdv-cashed">✓ Encaissé</span>`
+              ? `<button class="rdv-cashed" data-action="rdv-uncash" data-id="${esc(b.id)}" title="Annuler l'encaissement">✓ Encaissé<span>annuler</span></button>`
               : `<button class="rdv-btn primary" data-action="rdv-encaisser" data-id="${esc(b.id)}"
               data-barber="${esc(b.barber)}" data-price="${hasPrice ? esc(b.price) : ""}"
               data-prepaid="${pre || ""}" data-name="${esc(b.name)}">Encaisser</button>`}
@@ -3431,7 +3441,7 @@ function handleAction(action, data) {
         const amt = Math.round(Number.isFinite(price) ? price : pre);
         const ev = prepaidEvent(r.id);
         if (ev) localUpdate(ev.id, { amount: amt, method: "LIGNE", barber: data.barber, prepaid: null });
-        else localInsert({ id: newId(), type: "entry", barber: data.barber, amount: amt, method: "LIGNE", ts: Date.now(), coupon: false, rdv: false });
+        else localInsert({ id: rdvSaleId(r.id), type: "entry", barber: data.barber, amount: amt, method: "LIGNE", ts: Date.now(), coupon: false, rdv: false });
         markCashed(r.id);
         showToast(`Enregistré : ${data.barber} ${amt}€ · payé en ligne`);
         state.rdvPay = null;
@@ -3521,6 +3531,37 @@ function handleAction(action, data) {
           return loadRDV(true);
         })
         .catch((err) => { state.rdvTab.error = String(err.message || err); render(); });
+      break;
+    }
+    case "rdv-uncash": {
+      const b = (state.rdvTab.bookings || []).find((x) => x.id === data.id);
+      if (!b) return;
+      const sale = rdvSaleEvent(b.id);
+      const pp = prepaidEvent(b.id);
+      if (!confirm(`Annuler l'encaissement de ${b.name || "ce client"} ?` +
+        (sale || pp ? " La vente est retirée des Stats." : ""))) return;
+      const pre = Number(b.prepaid) || 0;
+      if (sale) localDelete(sale.id);
+      if (pp) {
+        // Back to "paid online, not yet encaissé": only the online part,
+        // for the booked barber.
+        const price = Number(b.price);
+        localUpdate(pp.id, {
+          amount: price > 0 && Math.round(price) - pre < 1 ? Math.round(price) : Math.round(pre * 100) / 100,
+          method: "LIGNE",
+          prepaid: null,
+          coupon: false,
+          rdv: false,
+          ...(BARBERS.includes(b.barber) ? { barber: b.barber } : {}),
+        });
+      }
+      b.cashed_at = null;
+      render();
+      syncNow();
+      rdvAdmin({ op: "cashed", id: b.id, undo: true }).catch(() => {});
+      showToast(sale || pp
+        ? "Encaissement annulé"
+        : "Encaissement annulé · supprimez la vente dans Stats (enregistrée avant cette mise à jour)");
       break;
     }
     case "ext-paid-edit": {
@@ -3769,7 +3810,7 @@ function handleAction(action, data) {
           prepaid: pre > 0 ? pre : null,
         });
         else localInsert({
-          id: newId(),
+          id: state.rdvPay ? rdvSaleId(state.rdvPay.id) : newId(),
           type: "entry",
           barber: state.selectedBarber,
           amount: finalAmt,

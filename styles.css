@@ -1156,8 +1156,10 @@ header h1 {
 .rdv-price.paid-set s { font-size: 13px; font-weight: 600; color: #8f877b; text-decoration-thickness: 2px; }
 .rdv-left { font-size: 16px; font-weight: 800; color: #fbbf24; white-space: nowrap; }
 .rdv-left.ok { color: #34d399; font-size: 14px; }
-.rdv-cashed { align-self: center; padding: 8px 12px; border-radius: 12px; font-size: 14px; font-weight: 800;
+.rdv-cashed { align-self: center; display: inline-flex; flex-direction: column; align-items: center; gap: 2px;
+  padding: 8px 12px; border-radius: 12px; font: inherit; font-size: 14px; font-weight: 800; cursor: pointer;
   color: #34d399; background: rgba(52, 211, 153, 0.12); border: 1px solid rgba(52, 211, 153, 0.4); white-space: nowrap; }
+.rdv-cashed span { font-size: 11px; font-weight: 600; color: #a8a29e; text-decoration: underline; }
 .rdv-card:has(.rdv-cashed) { opacity: 0.75; }
 .who-ask { margin: 4px 0 14px; padding: 14px 16px; border-radius: 16px; background: rgba(251, 191, 36, 0.12);
   border: 1.5px solid rgba(251, 191, 36, 0.55); }
