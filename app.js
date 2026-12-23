@@ -93,6 +93,10 @@ const state = {
     addBusy: false,
     addError: "",
     paidEdit: null, // booking id whose "Payé en ligne" buttons are reopened
+    editId: null, // booking id whose prestation / price is being changed
+    editDraft: {},
+    editBusy: false,
+    editError: "",
   },
   // Set when Encaisser is tapped in the RDV tab: the booking being paid.
   rdvPay: null, // { barber, price, prepaid, name } or null
@@ -355,7 +359,7 @@ function isMidEntry() {
   const ae = typeof document !== "undefined" ? document.activeElement : null;
   if (ae && TYPING_FIELDS.includes(ae.id)) return true;
   // The "Ajouter un RDV" form is open: background syncs must not redraw it.
-  if (state.tab === "rdv" && state.rdvTab.addOpen) return true;
+  if (state.tab === "rdv" && (state.rdvTab.addOpen || state.rdvTab.editId)) return true;
   return (
     state.tab === "register" &&
     ["amount", "payment", "expense-amount", "product-amount", "product-payment", "acompte-amount"].includes(state.view)
@@ -1842,6 +1846,30 @@ function renderAddRdv() {
   </div>`;
 }
 
+// Change the prestation and/or the price of a Planity or direct booking
+// (the client changed his mind at the shop).
+function renderEditRdv(b) {
+  const t = state.rdvTab;
+  const list = t.prices || [];
+  const dr = t.editDraft || {};
+  const svc = dr.service == null ? "keep" : String(dr.service);
+  const price = dr.price != null ? dr.price : b.price != null && b.price !== "" ? Number(b.price).toFixed(2) : "";
+  return `<div class="rdv-edit">
+    <div class="rdv-add-grid">
+      <label class="span2">Prestation<select id="edit-service">
+        <option value="keep"${svc === "keep" ? " selected" : ""}>Garder : ${esc(SERVICE_LABELS[b.service] || b.service)}</option>
+        ${list.map((p, i) => `<option value="${i}"${svc === String(i) ? " selected" : ""}>${esc(p.name)}${p.price != null && p.price !== "" ? ` · ${Number(p.price).toFixed(2)}€` : ""}</option>`).join("")}
+      </select></label>
+      <label class="span2">Prix €<input id="edit-price" inputmode="decimal" value="${esc(price)}"></label>
+    </div>
+    ${t.editError ? `<div class="rdv-error">${esc(t.editError)}</div>` : ""}
+    <div class="rdv-add-actions">
+      <button class="rdv-btn" data-action="ext-edit-close">Fermer</button>
+      <button class="rdv-btn primary" data-action="ext-edit-save" data-id="${esc(b.id)}" ${t.editBusy ? "disabled" : ""}>${t.editBusy ? "…" : "Enregistrer"}</button>
+    </div>
+  </div>`;
+}
+
 function readAddRdv() {
   const t = state.rdvTab;
   const v = (id) => (document.getElementById(id) || {}).value || "";
@@ -1950,8 +1978,10 @@ function renderRDV() {
             ${!isPlanity && (b.payment_status === "card" || b.payment_status === "charge_failed") && rdvStarted(b)
               ? `<button class="rdv-btn danger" data-action="rdv-noshow" data-id="${esc(b.id)}" data-fee="${noShowFee(b).toFixed(2)}" data-name="${esc(b.name)}">Absent</button>`
               : ""}
+            ${isExt && !b.cashed_at && t.editId !== b.id ? `<button class="rdv-btn" data-action="ext-edit-open" data-id="${esc(b.id)}">Modifier</button>` : ""}
             ${isPlanity ? "" : `<button class="rdv-btn danger" data-action="${isDirect ? "ext-cancel" : "rdv-cancel"}" data-id="${esc(b.id)}">Annuler</button>`}
           </div>
+            ${isExt && t.editId === b.id ? renderEditRdv(b) : ""}
             ${isExt && (!pre || t.paidEdit === b.id) ? `<div class="rdv-paid">
               <span class="rdv-paid-label">Payé en ligne :</span>
               <button class="rdv-chip ${!pre ? "on" : ""}" data-action="ext-paid" data-id="${esc(b.id)}" data-v="0">Rien</button>
@@ -3572,6 +3602,63 @@ function handleAction(action, data) {
         : "Encaissement annulé · supprimez la vente dans Stats (enregistrée avant cette mise à jour)");
       break;
     }
+    case "ext-edit-open": {
+      const t = state.rdvTab;
+      t.editId = data.id;
+      t.editDraft = {};
+      t.editError = "";
+      render();
+      if (!t.prices) {
+        planityPricesCall()
+          .then((list) => { t.prices = list; })
+          .catch(() => { t.prices = []; })
+          .finally(render);
+      }
+      break;
+    }
+    case "ext-edit-close": {
+      const t = state.rdvTab;
+      t.editId = null;
+      t.editDraft = {};
+      t.editError = "";
+      render();
+      break;
+    }
+    case "ext-edit-save": {
+      const t = state.rdvTab;
+      const b = (t.bookings || []).find((x) => x.id === data.id);
+      if (!b) return;
+      const svcVal = (document.getElementById("edit-service") || {}).value || "keep";
+      const item = svcVal === "keep" ? null : (t.prices || [])[Number(svcVal)];
+      const priceIn = String((document.getElementById("edit-price") || {}).value || "").trim().replace(",", ".");
+      const price = priceIn === "" ? null : Number(priceIn);
+      if (price != null && !(price >= 0 && price < 1000)) { t.editError = "Prix invalide."; render(); return; }
+      const payload = { op: "ext-edit", id: b.id };
+      if (item) {
+        payload.service = item.name;
+        if (item.duration) payload.duration = Number(item.duration);
+      }
+      if (price != null && (b.price == null || Math.abs(price - Number(b.price)) > 0.004)) payload.price = price;
+      if (!payload.service && payload.price == null) { t.editId = null; render(); return; }
+      t.editBusy = true;
+      t.editError = "";
+      render();
+      rdvAdmin(payload)
+        .then(() => {
+          // An online part already recorded in Stats follows a new full price.
+          if (payload.price != null && Number(b.prepaid) > 0) {
+            syncPrepaidEvent({ ...b, price: payload.price }, Number(b.prepaid));
+            syncNow();
+          }
+          t.editId = null;
+          t.editDraft = {};
+          showToast(`${b.name} : ${item ? item.name + " · " : ""}${(payload.price ?? Number(b.price)).toFixed(2)}€`);
+          return loadRDV(true);
+        })
+        .catch((err) => { t.editError = String(err.message || err); })
+        .finally(() => { t.editBusy = false; render(); });
+      break;
+    }
     case "ext-paid-edit": {
       const t = state.rdvTab;
       t.paidEdit = t.paidEdit === data.id ? null : data.id;
@@ -3960,8 +4047,24 @@ syncNow();
 for (const type of ["input", "change"]) {
   document.addEventListener(type, (ev) => {
     const id = ev.target && ev.target.id;
-    if (!id || !id.startsWith("ext-")) return;
     const t = state.rdvTab;
+    if (id === "edit-service" || id === "edit-price") {
+      t.editDraft = t.editDraft || {};
+      if (id === "edit-price") {
+        t.editDraft.price = ev.target.value;
+        return;
+      }
+      t.editDraft.service = ev.target.value;
+      // A prestation from the list brings its price.
+      const item = (t.prices || [])[Number(ev.target.value)];
+      if (ev.target.value !== "keep" && item && item.price != null && item.price !== "") {
+        t.editDraft.price = Number(item.price).toFixed(2);
+        const inp = document.getElementById("edit-price");
+        if (inp) inp.value = t.editDraft.price;
+      }
+      return;
+    }
+    if (!id || !id.startsWith("ext-")) return;
     t.addDraft = t.addDraft || {};
     t.addDraft[id.slice(4)] = ev.target.value;
   });

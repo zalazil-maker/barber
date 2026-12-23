@@ -130,7 +130,7 @@ let eventsColumnsReady = false;
 // The schema setup (~35 statements) only needs to run once per Worker
 // isolate, not on every request. A fresh deploy starts fresh isolates, so new
 // defaults added to the constants above still land on the next deploy.
-const SCHEMA_VERSION = "2026-12-23b";
+const SCHEMA_VERSION = "2026-12-23c";
 let schemaPromise = null;
 
 // Small in-memory cache, per isolate. Cleared on every write that could change
@@ -1041,7 +1041,8 @@ export default {
         `alter table planity_bookings
            add column if not exists source text not null default 'planity',
            add column if not exists prepaid numeric(6,2),
-           add column if not exists cashed_at timestamptz`
+           add column if not exists cashed_at timestamptz,
+           add column if not exists edited_at timestamptz`
       );
       await q("alter table bookings add column if not exists cashed_at timestamptz");
       const pp = await q("select count(*)::int as n from planity_prices");
@@ -1937,8 +1938,10 @@ export default {
                  (id, barber, service, price, slot_date, start_min, end_min, name, phone, email)
                values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
                on conflict (id) do update set
-                 barber = excluded.barber, service = excluded.service,
-                 price = coalesce(excluded.price, planity_bookings.price),
+                 barber = excluded.barber,
+                 service = case when planity_bookings.edited_at is null then excluded.service else planity_bookings.service end,
+                 price = case when planity_bookings.edited_at is null
+                              then coalesce(excluded.price, planity_bookings.price) else planity_bookings.price end,
                  start_min = excluded.start_min, end_min = excluded.end_min,
                  status = 'confirmed', cancelled_at = null
                returning id`,
@@ -2008,6 +2011,7 @@ export default {
             const todo = await q(
               `select id, service, price from planity_bookings
                 where status = 'confirmed' and source = 'planity' and cashed_at is null
+                  and edited_at is null
                   and (price is null or slot_date >= (now() at time zone 'Europe/Paris')::date)`
             );
             const ids = [];
@@ -2652,6 +2656,34 @@ export default {
               [String(body.id || ""), v > 0 ? v : null]
             );
             if (!(r.rows || []).length) return json({ error: "Rendez-vous introuvable." }, 404);
+            return json({ ok: true });
+          }
+
+          // The client changed his mind at the shop: new prestation and/or
+          // price on a Planity or direct booking. With a duration, the end
+          // time follows, so the website keeps the slot blocked. edited_at
+          // keeps the change when the email is read again or prices change.
+          if (body.op === "ext-edit") {
+            const id = String(body.id || "");
+            const service = body.service == null ? null : cleanText(body.service, 120);
+            const price = body.price === "" || body.price == null ? null : Number(String(body.price).replace(",", "."));
+            if (price != null && !(price >= 0 && price < 1000)) return json({ error: "Prix invalide." }, 400);
+            const dur = body.duration == null || body.duration === "" ? null : Math.round(Number(body.duration));
+            if (dur != null && !(dur >= 5 && dur <= 240)) return json({ error: "Durée invalide." }, 400);
+            if (service == null && price == null) return json({ error: "Rien à changer." }, 400);
+            const r = await q(
+              `update planity_bookings set
+                 service = coalesce($2, service),
+                 price = coalesce($3, price),
+                 end_min = case when $4::int is null then end_min else start_min + $4::int end,
+                 edited_at = now()
+               where id = $1 and status = 'confirmed' and cashed_at is null
+               returning id`,
+              [id, service || null, price, dur]
+            );
+            if (!(r.rows || []).length) {
+              return json({ error: "Rendez-vous introuvable ou déjà encaissé." }, 404);
+            }
             return json({ ok: true });
           }
 

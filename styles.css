@@ -1166,3 +1166,5 @@ header h1 {
 .who-q { font-size: 22px; font-weight: 800; color: #fbbf24; line-height: 1.2; }
 .who-q b { color: #fff; }
 .who-sub { margin-top: 6px; font-size: 14px; color: var(--text-2, #c9c1b4); }
+.rdv-card .rdv-edit { flex-basis: 100%; margin-top: 2px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.08); }
+.rdv-card:has(.rdv-edit) { flex-wrap: wrap; }
