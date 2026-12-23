@@ -1989,19 +1989,44 @@ export default {
               clean.push({ name, price, duration });
             }
             await q("delete from planity_prices");
-            let i = 0;
-            for (const p of clean) {
+            if (clean.length) {
+              // One insert for the whole list (each query is a subrequest).
+              const params = [];
+              const tuples = clean.map((p, i) => {
+                params.push(p.name, p.price, p.duration, i);
+                const b = params.length - 4;
+                return `($${b + 1},$${b + 2},$${b + 3},$${b + 4})`;
+              });
               await q(
-                "insert into planity_prices (name, price, duration, sort) values ($1,$2,$3,$4) on conflict (name) do nothing",
-                [p.name, p.price, p.duration, i++]
+                `insert into planity_prices (name, price, duration, sort) values ${tuples.join(",")} on conflict (name) do nothing`,
+                params
               );
             }
-            // Appointments already imported without a price pick it up now.
-            const pr = await q("select name, price, duration from planity_prices");
-            const missing = await q("select id, service from planity_bookings where price is null and status = 'confirmed'");
-            for (const b of missing.rows || []) {
-              const m = planityPriceFor(b.service, pr.rows || []);
-              if (m && m.price != null) await q("update planity_bookings set price = $2 where id = $1", [b.id, m.price]);
+            // New prices apply to Planity appointments from today on that are
+            // not encaissé yet, and to any still without a price. Past and
+            // encaissé ones keep the price they had.
+            const todo = await q(
+              `select id, service, price from planity_bookings
+                where status = 'confirmed' and source = 'planity' and cashed_at is null
+                  and (price is null or slot_date >= (now() at time zone 'Europe/Paris')::date)`
+            );
+            const ids = [];
+            const prices = [];
+            for (const b of todo.rows || []) {
+              const m = planityPriceFor(b.service, clean);
+              if (m && m.price != null && (b.price == null || Number(b.price) !== Number(m.price))) {
+                ids.push(b.id);
+                prices.push(m.price);
+              }
+            }
+            if (ids.length) {
+              const arr = (list) => "{" + list.map((v) => '"' + String(v).replace(/["\\]/g, "\\$&") + '"').join(",") + "}";
+              await q(
+                `update planity_bookings p set price = v.price
+                   from unnest($1::text[], $2::numeric[]) as v(id, price)
+                  where p.id = v.id`,
+                [arr(ids), arr(prices)]
+              );
             }
           }
           const r = await q("select name, price, duration from planity_prices order by sort, name");
