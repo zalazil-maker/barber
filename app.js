@@ -89,7 +89,12 @@ const state = {
     prices: null, // Planity price list, loaded when the editor opens
     pricesOpen: false,
     pricesBusy: false,
+    addOpen: false, // "+ Ajouter un RDV" form (clients who book by phone)
+    addBusy: false,
+    addError: "",
   },
+  // Set when Encaisser is tapped in the RDV tab: the booking being paid.
+  rdvPay: null, // { barber, price, prepaid, name } or null
   campaign: {
     ...loadCampaignDraft(),
     preview: null, // counts from the worker for the current text
@@ -194,6 +199,7 @@ function rebuildData() {
         method: e.method,
         coupon: !!e.coupon,
         rdv: !!e.rdv,
+        prepaid: Number(e.prepaid) > 0 ? Number(e.prepaid) : 0,
         time,
         createdAt: e.created_at || null,
       });
@@ -213,6 +219,15 @@ function rebuildData() {
       d.drawerCounts.push({ id: e.id, amount: Number(e.amount) || 0, time });
   }
   state.data = d;
+}
+
+// A sale can be partly prepaid online (a Planity deposit): `amount` stays the
+// full price, so the client counts once and the barber's share is unchanged,
+// `prepaid` is the online part and the rest was paid with `method`.
+function paidPart(e, m) {
+  const pre = Math.min(Number(e.prepaid) || 0, Number(e.amount) || 0);
+  if (m === "LIGNE") return e.method === "LIGNE" ? e.amount : pre;
+  return e.method === m ? e.amount - pre : 0;
 }
 
 function localInsert(row) {
@@ -292,6 +307,7 @@ async function fetchAll() {
     deleted_at: r.deleted_at || null,
     coupon: r.coupon === true || r.coupon === "t" || r.coupon === "true",
     rdv: r.rdv === true || r.rdv === "t" || r.rdv === "true",
+    prepaid: r.prepaid == null ? null : Number(r.prepaid),
     created_at: r.created_at || null,
   }));
   // Changes made while this download was in flight are still queued; lay them
@@ -485,9 +501,9 @@ function buildWeeklyReport() {
     productsTotal,
     productsCount: products.length,
     gross: haircutGross + productsTotal,
-    cash: sum(cash(entries), (e) => e.amount),
-    card: sum(card(entries), (e) => e.amount),
-    online: sum(online(entries), (e) => e.amount),
+    cash: sum(entries, (e) => paidPart(e, "ESP")),
+    card: sum(entries, (e) => paidPart(e, "CB")),
+    online: sum(entries, (e) => paidPart(e, "LIGNE")),
     expensesTotal: sum(expenses, (e) => e.amount),
     acomptesTotal: sum(acomptes, (e) => e.amount),
   };
@@ -502,8 +518,8 @@ function buildWeeklyReport() {
     days.push({
       date: new Date(dStart),
       customers: dE.length,
-      cash: sum(cash(dE), (e) => e.amount),
-      card: sum(card(dE), (e) => e.amount),
+      cash: sum(dE, (e) => paidPart(e, "ESP")),
+      card: sum(dE, (e) => paidPart(e, "CB")),
       products: dPTotal,
       total: sum(dE, (e) => e.amount) + dPTotal,
     });
@@ -525,9 +541,9 @@ function buildWeeklyReport() {
       haircutGross: haircutGrossB,
       products: productsB,
       productCount: bP.length,
-      cash: sum(cash(bE), (e) => e.amount),
-      card: sum(card(bE), (e) => e.amount),
-      online: sum(online(bE), (e) => e.amount),
+      cash: sum(bE, (e) => paidPart(e, "ESP")),
+      card: sum(bE, (e) => paidPart(e, "CB")),
+      online: sum(bE, (e) => paidPart(e, "LIGNE")),
       coupons: bE.filter((e) => e.coupon).length,
       rdvs: bE.filter((e) => e.rdv).length,
       acomptes: acompteTotal,
@@ -578,9 +594,9 @@ function buildMonthlyReport() {
     productsTotal,
     productsCount: products.length,
     gross: haircutGross + productsTotal,
-    cash: sum(cash(entries), (e) => e.amount),
-    card: sum(card(entries), (e) => e.amount),
-    online: sum(online(entries), (e) => e.amount),
+    cash: sum(entries, (e) => paidPart(e, "ESP")),
+    card: sum(entries, (e) => paidPart(e, "CB")),
+    online: sum(entries, (e) => paidPart(e, "LIGNE")),
     expensesTotal: sum(expenses, (e) => e.amount),
     acomptesTotal: sum(acomptes, (e) => e.amount),
   };
@@ -596,8 +612,8 @@ function buildMonthlyReport() {
     const winEnd = Math.min(wEnd, end);
     const wE = entries.filter((e) => e.time >= winStart && e.time < winEnd);
     const wP = products.filter((e) => e.time >= winStart && e.time < winEnd);
-    const wCash = sum(cash(wE), (e) => e.amount);
-    const wCard = sum(card(wE), (e) => e.amount);
+    const wCash = sum(wE, (e) => paidPart(e, "ESP"));
+    const wCard = sum(wE, (e) => paidPart(e, "CB"));
     const wProd = sum(wP, (e) => e.amount);
     weeks.push({
       startD: new Date(winStart),
@@ -606,7 +622,7 @@ function buildMonthlyReport() {
       cash: wCash,
       card: wCard,
       products: wProd,
-      online: sum(online(wE), (e) => e.amount),
+      online: sum(wE, (e) => paidPart(e, "LIGNE")),
       total: sum(wE, (e) => e.amount) + wProd,
     });
     cursor = wEnd;
@@ -628,9 +644,9 @@ function buildMonthlyReport() {
       haircutGross: haircutGrossB,
       products: productsB,
       productCount: bP.length,
-      cash: sum(cash(bE), (e) => e.amount),
-      card: sum(card(bE), (e) => e.amount),
-      online: sum(online(bE), (e) => e.amount),
+      cash: sum(bE, (e) => paidPart(e, "ESP")),
+      card: sum(bE, (e) => paidPart(e, "CB")),
+      online: sum(bE, (e) => paidPart(e, "LIGNE")),
       coupons: bE.filter((e) => e.coupon).length,
       rdvs: bE.filter((e) => e.rdv).length,
       acomptes: acompteTotal,
@@ -1090,6 +1106,18 @@ function renderRegister() {
     </div>`;
   }
 
+  if (state.view === "rdv-who" && state.rdvPay) {
+    const r = state.rdvPay;
+    return `<div class="screen">
+      <button class="back-btn" data-action="rdv-who-back">&larr; RDV</button>
+      <h2>Qui a fait le client ?</h2>
+      <p class="rdv-hint">${esc(r.name || "Client")} · réservé avec <b>${esc(r.barber)}</b>${r.price !== "" ? ` · ${Number(r.price).toFixed(2)}€` : ""}</p>
+      <div class="barbers">${BARBERS.map(
+        (b) => `<button class="barber-box ${barberColorClass(b)}${b === r.barber ? " booked" : ""}" data-action="rdv-who" data-barber="${b}">${b}${b === r.barber ? `<span class="label">réservé</span>` : ""}</button>`
+      ).join("")}</div>
+    </div>`;
+  }
+
   if (state.view === "product-barber") {
     return `<div class="screen">
       <button class="back-btn" data-action="back-home">&larr; Back</button>
@@ -1238,9 +1266,16 @@ function renderRegister() {
     const hasDiscount = state.coupon || state.rdv;
     const finalAmt = !isEdit && hasDiscount ? Math.round(raw * mult) : raw;
     const couponNote = state.coupon ? ` (coupon −20%)` : state.rdv ? ` (RDV −10%)` : "";
+    const pre = !isEdit && state.rdvPay ? Number(state.rdvPay.prepaid) || 0 : 0;
+    const prepaidNote = !pre
+      ? ""
+      : finalAmt - pre < 1 // register amounts are whole euros (35,99 → 36)
+        ? `<div class="prepaid-note full">✅ Déjà tout payé en ligne (${pre.toFixed(2)}€) · touchez <b>EN LIGNE</b></div>`
+        : `<div class="prepaid-note">💳 ${pre.toFixed(2)}€ déjà payés en ligne · reste <b>${(finalAmt - pre).toFixed(2)}€</b> à encaisser en ESP ou CB</div>`;
     return `<div class="screen">
       <button class="back-btn" data-action="back-amount">&larr; Back</button>
       <h2>${state.selectedBarber} — ${finalAmt}€${couponNote} — Payment?${editing}</h2>
+      ${prepaidNote}
       <div class="payment">
         <button class="pay-box esp" data-action="pay" data-method="ESP">
           ESP<span class="label">Cash</span>
@@ -1693,6 +1728,56 @@ async function campaignSend() {
   }
 }
 
+// "+ Ajouter un RDV": clients who book by phone or message. The booking
+// blocks the time on the website like a Planity one.
+function renderAddRdv() {
+  const t = state.rdvTab;
+  if (!t.addOpen) {
+    return `<button class="rdv-btn wide add-rdv" data-action="ext-open">+ Ajouter un RDV (téléphone, message…)</button>`;
+  }
+  const list = t.prices || [];
+  return `<div class="rdv-add">
+    <div class="rdv-section-title">Nouveau RDV · ${esc(rdvDayLabel())} ${esc(rdvDateISO())}</div>
+    <div class="rdv-add-grid">
+      <label>Barbier<select id="ext-barber">${SITE_BARBERS.map((b) => `<option>${esc(b)}</option>`).join("")}</select></label>
+      <label>Heure<input id="ext-time" type="time" step="300" value="10:00"></label>
+      <label class="span2">Prestation<select id="ext-service">
+        ${list.map((p, i) => `<option value="${i}">${esc(p.name)}${p.price != null && p.price !== "" ? ` · ${Number(p.price).toFixed(2)}€` : ""}</option>`).join("")}
+        <option value="other">Autre…</option>
+      </select></label>
+      <label>Prix € <small>(vide = prix de la liste)</small><input id="ext-price" inputmode="decimal" placeholder="auto"></label>
+      <label>Durée min <small>(vide = auto)</small><input id="ext-duration" inputmode="numeric" placeholder="auto"></label>
+      <label>Nom du client<input id="ext-name" autocomplete="off"></label>
+      <label>Téléphone<input id="ext-phone" inputmode="tel" autocomplete="off"></label>
+    </div>
+    ${t.addError ? `<div class="rdv-error">${esc(t.addError)}</div>` : ""}
+    <div class="rdv-add-actions">
+      <button class="rdv-btn" data-action="ext-close">Fermer</button>
+      <button class="rdv-btn primary" data-action="ext-save" ${t.addBusy ? "disabled" : ""}>${t.addBusy ? "…" : "Ajouter et bloquer le créneau"}</button>
+    </div>
+  </div>`;
+}
+
+function readAddRdv() {
+  const t = state.rdvTab;
+  const v = (id) => (document.getElementById(id) || {}).value || "";
+  const svc = v("ext-service");
+  const item = svc === "other" ? null : (t.prices || [])[Number(svc)];
+  const [hh, mm] = v("ext-time").split(":").map(Number);
+  const priceIn = v("ext-price").trim();
+  const durIn = v("ext-duration").trim();
+  return {
+    barber: v("ext-barber"),
+    date: rdvDateISO(),
+    start: hh * 60 + mm,
+    service: item ? item.name : "RDV",
+    price: priceIn !== "" ? priceIn : item && item.price != null ? item.price : "",
+    duration: durIn !== "" ? Number(durIn) : item && item.duration ? Number(item.duration) : 30,
+    name: v("ext-name").trim(),
+    phone: v("ext-phone").trim(),
+  };
+}
+
 function renderRDV() {
   const t = state.rdvTab;
 
@@ -1720,6 +1805,7 @@ function renderRDV() {
     </div>`;
 
   if (t.error) html += `<div class="rdv-error">${esc(t.error)}</div>`;
+  html += renderAddRdv();
   if (t.loading) html += `<div class="rdv-empty">Chargement…</div>`;
 
   const active = t.bookings.filter((b) => b.status === "confirmed");
@@ -1731,25 +1817,33 @@ function renderRDV() {
     } else {
       const total = active.reduce((s, b) => s + Number(b.price || 0), 0);
       const planityCount = active.filter((b) => b.source === "planity").length;
-      html += `<div class="rdv-summary">${active.length} RDV${planityCount ? ` (dont ${planityCount} Planity)` : ""} · ${total.toFixed(2)}€ attendus</div>`;
+      const directCount = active.filter((b) => b.source === "direct").length;
+      const parts = [planityCount && `${planityCount} Planity`, directCount && `${directCount} direct`].filter(Boolean);
+      html += `<div class="rdv-summary">${active.length} RDV${parts.length ? ` (dont ${parts.join(", ")})` : ""} · ${total.toFixed(2)}€ attendus</div>`;
       html += `<div class="rdv-list">`;
       for (const b of active) {
         const cls = barberColorClass(b.barber);
         const isPlanity = b.source === "planity";
+        const isDirect = b.source === "direct";
+        const isExt = isPlanity || isDirect;
         const hasPrice = b.price != null && b.price !== "";
-        html += `<div class="rdv-card${isPlanity ? " planity" : ""}">
-          <div class="rdv-time">${slotHHMM(Number(b.slot_min))}${isPlanity && b.end_min != null ? `<span class="rdv-end">${slotHHMM(Number(b.end_min))}</span>` : ""}</div>
+        const pre = Number(b.prepaid) || 0;
+        const full = pre > 0 && hasPrice && pre >= Number(b.price) - 0.005;
+        html += `<div class="rdv-card${isPlanity ? " planity" : ""}${isDirect ? " direct" : ""}">
+          <div class="rdv-time">${slotHHMM(Number(b.slot_min))}${isExt && b.end_min != null ? `<span class="rdv-end">${slotHHMM(Number(b.end_min))}</span>` : ""}</div>
           <div class="rdv-body">
             <div class="rdv-line1">
               <span class="rdv-barber ${cls}">${esc(b.barber)}</span>
               ${isPlanity ? `<span class="rdv-src-planity">Planity</span>` : ""}
+              ${isDirect ? `<span class="rdv-src-direct">Direct</span>` : ""}
               <span class="rdv-service">${esc(SERVICE_LABELS[b.service] || b.service)}</span>
               <span class="rdv-price">${hasPrice ? Number(b.price).toFixed(2) + "€" : "prix ?"}</span>
             </div>
             <div class="rdv-line2">
               <span class="rdv-name">${esc(b.name)}</span>
-              <a class="rdv-phone" href="tel:${esc(String(b.phone).replace(/\s/g, ""))}">${esc(b.phone)}</a>
+              ${b.phone ? `<a class="rdv-phone" href="tel:${esc(String(b.phone).replace(/\s/g, ""))}">${esc(b.phone)}</a>` : ""}
             </div>
+
             ${b.note ? `<div class="rdv-note">${esc(b.note)}</div>` : ""}
             ${b.payment_status === "card" || b.payment_status === "charge_failed"
               ? `<div class="rdv-card-saved">💳 Carte enregistrée · ${noShowFee(b).toFixed(2)}€ si absence${b.payment_status === "charge_failed" ? " · ⚠️ débit refusé" : ""}${b.rescheduled_at ? " · déplacé par le client" : ""}</div>`
@@ -1757,12 +1851,19 @@ function renderRDV() {
           </div>
           <div class="rdv-actions">
             <button class="rdv-btn primary" data-action="rdv-encaisser"
-              data-barber="${esc(b.barber)}" data-price="${hasPrice ? esc(b.price) : ""}">Encaisser</button>
+              data-barber="${esc(b.barber)}" data-price="${hasPrice ? esc(b.price) : ""}"
+              data-prepaid="${pre || ""}" data-name="${esc(b.name)}">Encaisser</button>
             ${!isPlanity && (b.payment_status === "card" || b.payment_status === "charge_failed") && rdvStarted(b)
               ? `<button class="rdv-btn danger" data-action="rdv-noshow" data-id="${esc(b.id)}" data-fee="${noShowFee(b).toFixed(2)}" data-name="${esc(b.name)}">Absent</button>`
               : ""}
-            ${isPlanity ? "" : `<button class="rdv-btn danger" data-action="rdv-cancel" data-id="${esc(b.id)}">Annuler</button>`}
+            ${isPlanity ? "" : `<button class="rdv-btn danger" data-action="${isDirect ? "ext-cancel" : "rdv-cancel"}" data-id="${esc(b.id)}">Annuler</button>`}
           </div>
+            ${isExt ? `<div class="rdv-paid">
+              <span class="rdv-paid-label">Payé en ligne :</span>
+              <button class="rdv-chip ${!pre ? "on" : ""}" data-action="ext-paid" data-id="${esc(b.id)}" data-v="0">Rien</button>
+              <button class="rdv-chip ${pre && !full ? "on" : ""}" data-action="ext-paid" data-id="${esc(b.id)}" data-v="ask" data-price="${hasPrice ? esc(b.price) : ""}">${pre && !full ? `Acompte ${pre.toFixed(2)}€` : "Acompte"}</button>
+              <button class="rdv-chip ${full ? "on" : ""}" data-action="ext-paid" data-id="${esc(b.id)}" data-v="full" data-price="${hasPrice ? esc(b.price) : ""}">Tout payé</button>
+            </div>` : ""}
         </div>`;
       }
       html += `</div>`;
@@ -1793,6 +1894,7 @@ function renderRDV() {
           <div class="rdv-body">
             <div class="rdv-line1"><span class="rdv-barber ${barberColorClass(b.barber)}">${esc(b.barber)}</span>
             ${b.source === "planity" ? `<span class="rdv-src-planity">Planity</span>` : ""}
+            ${b.source === "direct" ? `<span class="rdv-src-direct">Direct</span>` : ""}
             <span class="rdv-service">${esc(SERVICE_LABELS[b.service] || b.service)}</span></div>
             <div class="rdv-line2"><span class="rdv-name">${esc(b.name)}</span></div>
             ${b.status === "noshow" ? `<div class="rdv-card-saved">Absent · ${noShowFee(b).toFixed(2)}€ débités sur sa carte</div>` : ""}
@@ -1889,7 +1991,14 @@ function caisseSaveTicked(b, iso, ids) { localStorage.setItem(caisseTickedKey(b,
 function caisseDayItems(barber, dayMs, dayEnd) {
   const inDay = (e) => e.time >= dayMs && e.time < dayEnd && e.barber === barber;
   return [
-    ...state.data.entries.filter(inDay),
+    ...state.data.entries.filter(inDay).flatMap((e) => {
+      const pre = e.method === "LIGNE" ? 0 : Math.min(e.prepaid || 0, e.amount);
+      if (!pre) return [e];
+      return [
+        { ...e, amount: Math.round((e.amount - pre) * 100) / 100 },
+        { ...e, id: e.id + ":prepaid", method: "LIGNE", amount: pre, prepaidPart: true },
+      ];
+    }),
     ...state.data.products.filter((p) => inDay(p) && p.method).map((p) => ({ ...p, isProduct: true })),
   ];
 }
@@ -2157,9 +2266,9 @@ function renderStats() {
     stats[e.barber].total += e.amount;
     if (e.coupon) stats[e.barber].coupons++;
     if (e.rdv) stats[e.barber].rdvs++;
-    if (e.method === "ESP") stats[e.barber].esp += e.amount;
-    else if (e.method === "LIGNE") stats[e.barber].online += e.amount;
-    else stats[e.barber].cb += e.amount;
+    stats[e.barber].esp += paidPart(e, "ESP");
+    stats[e.barber].cb += paidPart(e, "CB");
+    stats[e.barber].online += paidPart(e, "LIGNE");
   }
   for (const a of weekAcomptes) {
     if (stats[a.barber]) stats[a.barber].acomptes += a.amount;
@@ -2456,12 +2565,12 @@ function computeBucket(start, end, barberFilter) {
   const products = state.data.products.filter(sel);
   const cash = entries.filter((e) => e.method === "ESP");
   const card = entries.filter((e) => e.method === "CB");
-  const onlineTotal = entries.filter((e) => e.method === "LIGNE").reduce((s, e) => s + e.amount, 0);
+  const onlineTotal = entries.reduce((s, e) => s + paidPart(e, "LIGNE"), 0);
   const haircutRevenue = entries.reduce((s, e) => s + e.amount, 0);
   const productsTotal = products.reduce((s, e) => s + e.amount, 0);
   const revenue = haircutRevenue + productsTotal;
-  const cashTotal = cash.reduce((s, e) => s + e.amount, 0);
-  const cardTotal = card.reduce((s, e) => s + e.amount, 0);
+  const cashTotal = entries.reduce((s, e) => s + paidPart(e, "ESP"), 0);
+  const cardTotal = entries.reduce((s, e) => s + paidPart(e, "CB"), 0);
   const coupons = entries.filter((e) => e.coupon).length;
   const rdvs = entries.filter((e) => e.rdv).length;
   const acompteTotal = acomptes.reduce((s, e) => s + e.amount, 0);
@@ -2516,7 +2625,7 @@ function drawerAt(atMs) {
   const inWindow = (t) => (last ? t > from : t >= from) && t < atMs;
   const sum = (arr) => arr.filter((x) => inWindow(x.time)).reduce((s, x) => s + (Number(x.amount) || 0), 0);
 
-  const cashIn = sum(state.data.entries.filter((e) => e.method === "ESP"));
+  const cashIn = sum(state.data.entries.map((e) => ({ time: e.time, amount: paidPart(e, "ESP") })));
   const acomptes = sum(state.data.acomptes);
   const expenses = sum(state.data.expenses);
   const retraits = sum(state.data.retraits);
@@ -3214,16 +3323,108 @@ function handleAction(action, data) {
       break;
     }
     case "rdv-encaisser": {
+      // Clients often take whoever is free, so ask who actually did it
+      // (the booked barber is highlighted) before the payment screen.
       // Website prices are already the discounted RDV rate, so the register's
       // own −10% RDV toggle stays off here to avoid discounting twice.
+      state.rdvPay = {
+        barber: data.barber,
+        price: data.price === "" || data.price == null ? "" : data.price,
+        prepaid: Number(data.prepaid) || 0,
+        name: data.name || "",
+      };
       state.tab = "register";
-      state.view = "payment";
-      state.selectedBarber = data.barber;
-      state.amount = data.price === "" || data.price == null ? "" : String(Math.round(Number(data.price)));
+      state.view = "rdv-who";
       state.coupon = false;
       state.rdv = false;
       state.entryDate = null;
       render();
+      break;
+    }
+    case "rdv-who": {
+      const r = state.rdvPay;
+      if (!r) return;
+      state.selectedBarber = data.barber;
+      const amt = r.price === "" ? NaN : Math.round(Number(r.price));
+      state.amount = Number.isFinite(amt) ? String(amt) : "";
+      state.view = state.amount ? "payment" : "amount";
+      render();
+      break;
+    }
+    case "rdv-who-back":
+      state.rdvPay = null;
+      state.view = "home";
+      state.tab = "rdv";
+      render();
+      break;
+    case "ext-open": {
+      const t = state.rdvTab;
+      t.addOpen = true;
+      t.addError = "";
+      render();
+      if (!t.prices) {
+        planityPricesCall()
+          .then((list) => { t.prices = list; })
+          .catch(() => { t.prices = []; })
+          .finally(render);
+      }
+      break;
+    }
+    case "ext-close":
+      state.rdvTab.addOpen = false;
+      render();
+      break;
+    case "ext-save": {
+      const t = state.rdvTab;
+      const f = readAddRdv();
+      if (!f.name) { t.addError = "Entrez le nom du client."; render(); return; }
+      if (!Number.isFinite(f.start)) { t.addError = "Entrez l'heure."; render(); return; }
+      const send = (force) =>
+        rdvAdmin({ op: "ext-add", ...f, force })
+          .then(() => {
+            t.addOpen = false;
+            t.addError = "";
+            showToast(`RDV ajouté · ${f.barber} ${slotHHMM(f.start)} · créneau bloqué sur le site`);
+            loadRDV(true);
+          });
+      t.addBusy = true;
+      render();
+      send(false)
+        .catch((err) => {
+          const msg = String(err.message || err);
+          if (/a déjà/.test(msg) && confirm(msg + "\n\nAjouter quand même ?")) return send(true);
+          t.addError = msg;
+        })
+        .catch((err) => { t.addError = String(err.message || err); })
+        .finally(() => { t.addBusy = false; render(); });
+      break;
+    }
+    case "ext-paid": {
+      let v = 0;
+      if (data.v === "full") {
+        v = Number(data.price);
+        if (!(v > 0)) {
+          const a = prompt("Montant payé en ligne (€) ?");
+          if (a == null) return;
+          v = Number(String(a).replace(",", "."));
+        }
+      } else if (data.v === "ask") {
+        const half = Number(data.price) > 0 ? (Math.round(Number(data.price) * 50) / 100).toFixed(2) : "";
+        const a = prompt("Acompte payé en ligne (€) ?", half);
+        if (a == null) return;
+        v = Number(String(a).replace(",", "."));
+      }
+      if (!(v >= 0)) { alert("Montant invalide."); return; }
+      rdvAdmin({ op: "ext-paid", id: data.id, prepaid: v })
+        .then(() => loadRDV(true))
+        .catch((err) => { state.rdvTab.error = String(err.message || err); render(); });
+      break;
+    }
+    case "ext-cancel": {
+      if (!confirm("Annuler ce rendez-vous ? Le créneau se rouvre sur le site.")) return;
+      rdvAdmin({ op: "ext-cancel", id: data.id })
+        .then(() => { showToast("Rendez-vous annulé"); loadRDV(true); })
+        .catch((err) => { state.rdvTab.error = String(err.message || err); render(); });
       break;
     }
     case "download-pdf":
@@ -3252,6 +3453,7 @@ function handleAction(action, data) {
       }
       break;
     case "select-barber":
+      state.rdvPay = null;
       state.selectedBarber = data.barber;
       state.amount = "";
       state.coupon = false;
@@ -3398,6 +3600,7 @@ function handleAction(action, data) {
       break;
     }
     case "back-home":
+      state.rdvPay = null;
       if (state.editingId) {
         state.editingId = null;
         state.tab = "stats";
@@ -3446,6 +3649,7 @@ function handleAction(action, data) {
         const hasDiscount = state.coupon || state.rdv;
         const finalAmt = hasDiscount ? Math.round(rawAmt * mult) : rawAmt;
         const ts = tsFromEntryDate();
+        const pre = state.rdvPay && data.method !== "LIGNE" ? Math.min(Number(state.rdvPay.prepaid) || 0, finalAmt) : 0;
         localInsert({
           id: newId(),
           type: "entry",
@@ -3455,6 +3659,7 @@ function handleAction(action, data) {
           ts,
           coupon: state.coupon,
           rdv: state.rdv,
+          ...(pre > 0 ? { prepaid: pre } : {}),
         });
         const tag = state.coupon ? " (−20%)" : state.rdv ? " (RDV −10%)" : "";
         showToast(
@@ -3469,6 +3674,7 @@ function handleAction(action, data) {
       state.coupon = false;
       state.rdv = false;
       state.entryDate = null;
+      state.rdvPay = null;
       render();
       syncNow();
       break;

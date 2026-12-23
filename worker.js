@@ -130,7 +130,7 @@ let eventsColumnsReady = false;
 // The schema setup (~35 statements) only needs to run once per Worker
 // isolate, not on every request. A fresh deploy starts fresh isolates, so new
 // defaults added to the constants above still land on the next deploy.
-const SCHEMA_VERSION = "2026-12-22b";
+const SCHEMA_VERSION = "2026-12-23a";
 let schemaPromise = null;
 
 // Small in-memory cache, per isolate. Cleared on every write that could change
@@ -1014,6 +1014,11 @@ export default {
            sort int not null default 0
          )`
       );
+      // 'planity' rows come from the Gmail script; 'direct' rows are clients
+      // who booked by phone or message and were added from the counter app.
+      // prepaid = what the client already paid online (Planity), null = nothing.
+      await q("alter table planity_bookings add column if not exists source text not null default 'planity'");
+      await q("alter table planity_bookings add column if not exists prepaid numeric(6,2)");
       const pp = await q("select count(*)::int as n from planity_prices");
       if (!Number((pp.rows || [{}])[0]?.n || 0)) {
         await insertRows(
@@ -1039,6 +1044,9 @@ export default {
       if (eventsColumnsReady) return;
       await q("alter table events add column if not exists coupon boolean not null default false");
       await q("alter table events add column if not exists rdv boolean not null default false");
+      // Part of the price already paid online (a Planity deposit); the rest
+      // was paid with `method`. Null when nothing was prepaid.
+      await q("alter table events add column if not exists prepaid numeric");
       eventsColumnsReady = true;
     }
 
@@ -1869,7 +1877,7 @@ export default {
             for (const l of parsed.lines) {
               const r = await q(
                 `update planity_bookings set status = 'cancelled', cancelled_at = now()
-                 where status = 'confirmed' and slot_date = $1 and start_min = $2
+                 where status = 'confirmed' and source = 'planity' and slot_date = $1 and start_min = $2
                    and (phone = $3 or lower(name) = lower($4))
                  returning id`,
                 [parsed.date, l.start, parsed.phone, parsed.name]
@@ -1891,7 +1899,7 @@ export default {
             const end = l.end > l.start ? l.end : l.start + (match && match.duration ? Number(match.duration) : 30);
             // The same appointment sent twice (script re-run) is skipped.
             const dup = await q(
-              `select 1 from planity_bookings where status = 'confirmed' and slot_date = $1
+              `select 1 from planity_bookings where status = 'confirmed' and source = 'planity' and slot_date = $1
                  and start_min = $2 and barber = $3 and (phone = $4 or lower(name) = lower($5)) limit 1`,
               [parsed.date, l.start, barber, parsed.phone, parsed.name]
             );
@@ -1999,13 +2007,13 @@ export default {
           );
           const planity = await q(
             `select id, barber, service, price, slot_date, start_min as slot_min, end_min,
-                    name, phone, email, status, created_at
+                    name, phone, email, status, created_at, source, prepaid
              from planity_bookings where slot_date between $1 and $2`,
             [from, to]
           );
           const all = (rows.rows || [])
             .map((b) => ({ ...b, source: "site" }))
-            .concat((planity.rows || []).map((b) => ({ ...b, note: null, source: "planity" })));
+            .concat((planity.rows || []).map((b) => ({ ...b, note: null, source: b.source || "planity" })));
           all.sort((a, b) =>
             String(a.slot_date).localeCompare(String(b.slot_date)) || Number(a.slot_min) - Number(b.slot_min)
           );
@@ -2535,6 +2543,70 @@ export default {
             return json({ ok: true });
           }
 
+          // A client who booked by phone or message: added from the counter
+          // app, and blocks the time on the website like a Planity booking.
+          if (body.op === "ext-add") {
+            if (!isValidDate(body.date)) return json({ error: "Date invalide." }, 400);
+            const acfg = await loadConfig();
+            if (!acfg.barbers.includes(body.barber)) return json({ error: "Barbier inconnu." }, 400);
+            const start = Number(body.start);
+            const duration = Number(body.duration);
+            if (!Number.isInteger(start) || start < 0 || start >= 24 * 60) return json({ error: "Heure invalide." }, 400);
+            if (!Number.isInteger(duration) || duration < 5 || duration > 240) return json({ error: "Durée invalide." }, 400);
+            const name = cleanText(body.name, 80);
+            if (!name) return json({ error: "Nom du client manquant." }, 400);
+            const price = body.price === "" || body.price == null ? null : Number(String(body.price).replace(",", "."));
+            if (price != null && !(price >= 0 && price < 1000)) return json({ error: "Prix invalide." }, 400);
+            const end = start + duration;
+            if (!body.force) {
+              const clash = await q(
+                `select name, slot_min as s from bookings
+                   where barber = $1 and slot_date = $2 and status in ('confirmed','pending')
+                     and slot_min < $4::int and slot_min + coalesce(duration_min, 30) > $3::int
+                 union all
+                 select name, start_min from planity_bookings
+                   where barber = $1 and slot_date = $2 and status = 'confirmed'
+                     and start_min < $4::int and end_min > $3::int
+                 limit 1`,
+                [body.barber, body.date, start, end]
+              );
+              const c = (clash.rows || [])[0];
+              if (c) return json({ error: `${body.barber} a déjà ${c.name} à ${hhmm(Number(c.s))}.`, clash: true }, 409);
+            }
+            const id = "direct:" + token();
+            await q(
+              `insert into planity_bookings
+                 (id, barber, service, price, slot_date, start_min, end_min, name, phone, source)
+               values ($1,$2,$3,$4,$5,$6,$7,$8,$9,'direct')`,
+              [id, body.barber, cleanText(body.service, 120) || "RDV", price, body.date, start, end,
+               name, cleanText(body.phone, 25) || null]
+            );
+            return json({ ok: true, id });
+          }
+
+          // What the client already paid online for a Planity (or direct)
+          // booking: 0 / empty = nothing, otherwise the amount.
+          if (body.op === "ext-paid") {
+            const v = body.prepaid === "" || body.prepaid == null ? 0 : Number(String(body.prepaid).replace(",", "."));
+            if (!(v >= 0 && v < 1000)) return json({ error: "Montant invalide." }, 400);
+            const r = await q(
+              "update planity_bookings set prepaid = $2 where id = $1 returning id",
+              [String(body.id || ""), v > 0 ? v : null]
+            );
+            if (!(r.rows || []).length) return json({ error: "Rendez-vous introuvable." }, 404);
+            return json({ ok: true });
+          }
+
+          if (body.op === "ext-cancel") {
+            const r = await q(
+              `update planity_bookings set status = 'cancelled', cancelled_at = now()
+               where id = $1 and status = 'confirmed' returning id`,
+              [String(body.id || "")]
+            );
+            if (!(r.rows || []).length) return json({ error: "Rendez-vous introuvable ou déjà annulé." }, 404);
+            return json({ ok: true });
+          }
+
           return json({ error: "Unknown op" }, 400);
         }
 
@@ -2545,7 +2617,7 @@ export default {
       if (request.method === "GET") {
         await ensureEventsColumns();
         const out = await q(
-          "select id, type, barber, amount, method, ts, deleted_at, coupon, rdv, created_at from events order by ts desc limit 5000"
+          "select id, type, barber, amount, method, ts, deleted_at, coupon, rdv, prepaid, created_at from events order by ts desc limit 5000"
         );
         return json(out.rows || []);
       }
@@ -2557,8 +2629,8 @@ export default {
         if (body.op === "insert") {
           const r = body.row || {};
           await q(
-            "insert into events (id, type, barber, amount, method, ts, coupon, rdv) " +
-              "values ($1,$2,$3,$4,$5,$6,$7,$8) on conflict (id) do nothing",
+            "insert into events (id, type, barber, amount, method, ts, coupon, rdv, prepaid) " +
+              "values ($1,$2,$3,$4,$5,$6,$7,$8,$9) on conflict (id) do nothing",
             [
               r.id,
               r.type,
@@ -2568,6 +2640,7 @@ export default {
               r.ts,
               r.coupon === true,
               r.rdv === true,
+              Number(r.prepaid) > 0 ? Number(r.prepaid) : null,
             ]
           );
           return json({ ok: true });
@@ -2589,6 +2662,10 @@ export default {
           if (p.rdv !== undefined) {
             sets.push("rdv=$" + i++);
             vals.push(p.rdv === true);
+          }
+          if (p.prepaid !== undefined) {
+            sets.push("prepaid=$" + i++);
+            vals.push(Number(p.prepaid) > 0 ? Number(p.prepaid) : null);
           }
           vals.push(body.id);
           await q(

@@ -1122,3 +1122,32 @@ header h1 {
 .pp-row { display: grid; grid-template-columns: 1fr 64px 52px auto; gap: 6px; align-items: center; }
 .pp-row input { min-width: 0; padding: 10px 8px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.15);
   background: rgba(255,255,255,0.06); color: #fff; font-size: 14px; }
+
+/* Direct bookings (phone / message), payment chips, add form */
+.rdv-src-direct { font-size: 11px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
+  padding: 2px 7px; border-radius: 999px; background: rgba(251, 146, 60, 0.15); color: #fdba74; }
+.rdv-card.direct { border-color: rgba(251, 146, 60, 0.35); }
+.rdv-paid { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+.rdv-paid-label { font-size: 12px; opacity: 0.7; margin-right: 2px; }
+.rdv-chip { padding: 5px 10px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.18);
+  background: rgba(255,255,255,0.05); color: #e8e2d6; font-size: 12px; font-weight: 600; cursor: pointer; }
+.rdv-chip.on { background: rgba(167, 139, 250, 0.22); border-color: rgba(167, 139, 250, 0.7); color: #ddd6fe; }
+.add-rdv { margin: 4px 0 14px; border-style: dashed; }
+.rdv-add { margin: 4px 0 16px; padding: 14px; border-radius: 18px; border: 1px solid rgba(217, 180, 90, 0.35);
+  background: rgba(217, 180, 90, 0.06); }
+.rdv-add-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.rdv-add-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #cfc6b8; min-width: 0; }
+.rdv-add-grid label small { opacity: 0.6; font-size: 11px; }
+.rdv-add-grid .span2 { grid-column: 1 / -1; }
+.rdv-add-grid input, .rdv-add-grid select { min-width: 0; width: 100%; padding: 10px 8px; border-radius: 10px;
+  border: 1px solid rgba(255,255,255,0.15); background: rgba(255,255,255,0.06); color: #fff; font-size: 15px; }
+.rdv-add-grid select option { color: #000; }
+.rdv-add-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; flex-wrap: wrap; }
+.prepaid-note { margin: -4px 0 14px; padding: 12px 14px; border-radius: 14px; font-size: 15px; line-height: 1.4;
+  background: rgba(167, 139, 250, 0.14); border: 1px solid rgba(167, 139, 250, 0.45); color: #e9e5ff; }
+.prepaid-note.full { background: rgba(52, 211, 153, 0.14); border-color: rgba(52, 211, 153, 0.5); color: #d1fae5; }
+.barber-box.booked { outline: 3px solid var(--gold); outline-offset: 2px; }
+.barber-box .label { position: absolute; left: 18px; top: 14px; font-size: 12px; font-weight: 700;
+  letter-spacing: 0.06em; text-transform: uppercase; color: var(--gold-hi); }
+.rdv-card:has(.rdv-paid) { flex-wrap: wrap; }
+.rdv-card .rdv-paid { flex-basis: 100%; margin-top: 2px; padding-top: 10px; border-top: 1px solid rgba(255,255,255,0.08); }
