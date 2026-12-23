@@ -2709,6 +2709,10 @@ export default {
             sets.push("rdv=$" + i++);
             vals.push(p.rdv === true);
           }
+          if (typeof p.barber === "string" && p.barber.trim()) {
+            sets.push("barber=$" + i++);
+            vals.push(p.barber.trim().slice(0, 40));
+          }
           if (p.prepaid !== undefined) {
             sets.push("prepaid=$" + i++);
             vals.push(Number(p.prepaid) > 0 ? Number(p.prepaid) : null);

@@ -1272,10 +1272,14 @@ function renderRegister() {
       ? ""
       : finalAmt - pre < 1 // register amounts are whole euros (35,99 → 36)
         ? `<div class="prepaid-note full">✅ Déjà tout payé en ligne (${pre.toFixed(2)}€) · touchez <b>EN LIGNE</b></div>`
-        : `<div class="prepaid-note">💳 ${pre.toFixed(2)}€ déjà payés en ligne · reste <b>${(finalAmt - pre).toFixed(2)}€</b> à encaisser en ESP ou CB</div>`;
+        : `<div class="prepaid-note">Prix ${finalAmt}€ · <b>${euros(pre)} déjà payés en ligne</b> (comptés automatiquement)</div>`;
+    // Part-paid online: the counter only takes what's left, never EN LIGNE.
+    const partial = pre > 0 && finalAmt - pre >= 1;
     return `<div class="screen">
       <button class="back-btn" data-action="back-amount">&larr; Back</button>
-      <h2>${state.selectedBarber} — ${finalAmt}€${couponNote} — Payment?${editing}</h2>
+      <h2>${partial
+        ? `${state.selectedBarber} — reste ${euros(finalAmt - pre)} à payer`
+        : `${state.selectedBarber} — ${finalAmt}€${couponNote} — Payment?${editing}`}</h2>
       ${prepaidNote}
       <div class="payment">
         <button class="pay-box esp" data-action="pay" data-method="ESP">
@@ -1284,9 +1288,9 @@ function renderRegister() {
         <button class="pay-box cb" data-action="pay" data-method="CB">
           CB<span class="label">Card</span>
         </button>
-        <button class="pay-box ligne" data-action="pay" data-method="LIGNE">
+        ${partial ? "" : `<button class="pay-box ligne" data-action="pay" data-method="LIGNE">
           EN LIGNE<span class="label">Already paid on Planity / website</span>
-        </button>
+        </button>`}
       </div>
     </div>`;
   }
@@ -1522,6 +1526,56 @@ function renderPlanityPrices() {
       <button class="rdv-btn" data-action="pp-close">Fermer</button>
     </div>`;
   return html;
+}
+
+// The online part of a booking is recorded in Stats as soon as Acompte /
+// Tout payé is tapped: one sale with id "pp:<booking id>:<n>", EN LIGNE, for
+// the booked barber. Encaisser then completes that same sale (who did it,
+// full price, what was paid in the shop), so a client is never counted twice.
+function prepaidEvent(bookingId) {
+  const pfx = "pp:" + bookingId + ":";
+  return state.events.find((e) => !e.deleted_at && String(e.id).startsWith(pfx));
+}
+function syncPrepaidEvent(b, v) {
+  if (!b || b.cashed_at) return;
+  const ev = prepaidEvent(b.id);
+  if (!(v > 0)) {
+    if (ev) localDelete(ev.id);
+    return;
+  }
+  const price = Number(b.price);
+  const amount = price > 0 && Math.round(price) - v < 1 ? Math.round(price) : Math.round(v * 100) / 100;
+  if (ev) {
+    localUpdate(ev.id, { amount, method: "LIGNE", prepaid: null });
+    return;
+  }
+  if (!BARBERS.includes(b.barber)) return; // unknown barber: recorded at Encaisser
+  const [y, m, d] = String(b.slot_date).slice(0, 10).split("-").map(Number);
+  localInsert({
+    id: "pp:" + b.id + ":" + Date.now().toString(36),
+    type: "entry",
+    barber: b.barber,
+    amount,
+    method: "LIGNE",
+    ts: new Date(y, m - 1, d, 0, Number(b.slot_min) || 0).getTime(),
+    coupon: false,
+    rdv: false,
+  });
+}
+
+// "12€" or "11.50€": whole euros without decimals.
+function euros(n) {
+  const v = Math.round(Number(n) * 100) / 100;
+  return (Number.isInteger(v) ? String(v) : v.toFixed(2)) + "€";
+}
+
+// Payment chips for a sale. Part-paid online shows both parts:
+// "11€ ESP" + "11€ LIGNE", so the shop part is never read as the total.
+function payChips(e) {
+  const pre = Math.min(Number(e.prepaid) || 0, Number(e.amount) || 0);
+  if (!pre || e.method === "LIGNE") return `<span class="pay ${e.method}">${e.method}</span>`;
+  return `<span class="pay ${e.method}">${euros(e.amount - pre)} ${e.method}</span>` +
+    `<span class="pay LIGNE">${euros(pre)} LIGNE</span>`;
 }
 
 // Tells the worker this booking was paid at the counter. If it fails (no
@@ -2425,7 +2479,7 @@ function renderStats() {
             <span class="amt">${e.amount}€</span>
             ${e.coupon ? `<span class="coupon-tag">−20%</span>` : ""}
             ${e.rdv ? `<span class="rdv-tag">RDV −10%</span>` : ""}
-            <span class="pay ${e.method}">${e.method}</span>
+            ${payChips(e)}
             <button class="edit-btn" data-action="edit-entry" data-id="${e.id}" title="Edit">✎</button>
             <button class="del-btn" data-action="delete-entry" data-id="${e.id}" title="Delete">×</button>
           </div>
@@ -3371,7 +3425,9 @@ function handleAction(action, data) {
       // Already fully paid online: nothing to ask, just who did it.
       if (pre > 0 && (!Number.isFinite(price) || Math.round(price) - pre < 1)) {
         const amt = Math.round(Number.isFinite(price) ? price : pre);
-        localInsert({ id: newId(), type: "entry", barber: data.barber, amount: amt, method: "LIGNE", ts: Date.now(), coupon: false, rdv: false });
+        const ev = prepaidEvent(r.id);
+        if (ev) localUpdate(ev.id, { amount: amt, method: "LIGNE", barber: data.barber, prepaid: null });
+        else localInsert({ id: newId(), type: "entry", barber: data.barber, amount: amt, method: "LIGNE", ts: Date.now(), coupon: false, rdv: false });
         markCashed(r.id);
         showToast(`Enregistré : ${data.barber} ${amt}€ · payé en ligne`);
         state.rdvPay = null;
@@ -3453,8 +3509,13 @@ function handleAction(action, data) {
       }
       if (!(v >= 0)) { alert("Montant invalide."); return; }
       state.rdvTab.paidEdit = null;
+      const booking = (state.rdvTab.bookings || []).find((x) => x.id === data.id);
       rdvAdmin({ op: "ext-paid", id: data.id, prepaid: v })
-        .then(() => loadRDV(true))
+        .then(() => {
+          syncPrepaidEvent(booking, v);
+          syncNow();
+          return loadRDV(true);
+        })
         .catch((err) => { state.rdvTab.error = String(err.message || err); render(); });
       break;
     }
@@ -3694,7 +3755,16 @@ function handleAction(action, data) {
         const finalAmt = hasDiscount ? Math.round(rawAmt * mult) : rawAmt;
         const ts = tsFromEntryDate();
         const pre = state.rdvPay && data.method !== "LIGNE" ? Math.min(Number(state.rdvPay.prepaid) || 0, finalAmt) : 0;
-        localInsert({
+        const ppEv = state.rdvPay ? prepaidEvent(state.rdvPay.id) : null;
+        if (ppEv) localUpdate(ppEv.id, {
+          barber: state.selectedBarber,
+          amount: finalAmt,
+          method: data.method,
+          coupon: state.coupon,
+          rdv: state.rdv,
+          prepaid: pre > 0 ? pre : null,
+        });
+        else localInsert({
           id: newId(),
           type: "entry",
           barber: state.selectedBarber,
@@ -3708,9 +3778,11 @@ function handleAction(action, data) {
         if (state.rdvPay) markCashed(state.rdvPay.id);
         const tag = state.coupon ? " (−20%)" : state.rdv ? " (RDV −10%)" : "";
         showToast(
-          `Saved: ${state.selectedBarber} ${finalAmt}€ ${data.method}${tag}${
-            state.entryDate ? " (backdated)" : ""
-          }`
+          pre > 0
+            ? `Enregistré : ${state.selectedBarber} · ${euros(finalAmt - pre)} ${data.method} + ${euros(pre)} en ligne`
+            : `Saved: ${state.selectedBarber} ${finalAmt}€ ${data.method}${tag}${
+                state.entryDate ? " (backdated)" : ""
+              }`
         );
       }
       state.view = "home";
