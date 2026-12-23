@@ -34,6 +34,10 @@ function setup() {
 
 /** Called every minute by the timer. */
 function syncPlanity() {
+  // Quiet hours: no check from 1:00 to 8:59 (Paris time). Emails that
+  // arrive overnight are picked up by the first run at 9:00.
+  const hour = Number(Utilities.formatDate(new Date(), "Europe/Paris", "H"));
+  if (hour >= 1 && hour < 9) return;
   run_(SEARCH + " newer_than:2d", false);
 }
 
