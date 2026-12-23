@@ -130,7 +130,7 @@ let eventsColumnsReady = false;
 // The schema setup (~35 statements) only needs to run once per Worker
 // isolate, not on every request. A fresh deploy starts fresh isolates, so new
 // defaults added to the constants above still land on the next deploy.
-const SCHEMA_VERSION = "2026-12-23a";
+const SCHEMA_VERSION = "2026-12-23b";
 let schemaPromise = null;
 
 // Small in-memory cache, per isolate. Cleared on every write that could change
@@ -1035,8 +1035,15 @@ export default {
       // 'planity' rows come from the Gmail script; 'direct' rows are clients
       // who booked by phone or message and were added from the counter app.
       // prepaid = what the client already paid online (Planity), null = nothing.
-      await q("alter table planity_bookings add column if not exists source text not null default 'planity'");
-      await q("alter table planity_bookings add column if not exists prepaid numeric(6,2)");
+      // cashed_at: set when the booking was paid at the counter (Encaisser),
+      // so the card shows "Encaissé" and nobody records the same client twice.
+      await q(
+        `alter table planity_bookings
+           add column if not exists source text not null default 'planity',
+           add column if not exists prepaid numeric(6,2),
+           add column if not exists cashed_at timestamptz`
+      );
+      await q("alter table bookings add column if not exists cashed_at timestamptz");
       const pp = await q("select count(*)::int as n from planity_prices");
       if (!Number((pp.rows || [{}])[0]?.n || 0)) {
         await insertRows(
@@ -2020,7 +2027,7 @@ export default {
           const rows = await q(
             `select id, barber, service, price, slot_date, slot_min, name, phone,
                     email, note, status, created_at,
-                    payment_status, rescheduled_at, noshow_at
+                    payment_status, rescheduled_at, noshow_at, cashed_at
              from bookings
              where slot_date between $1 and $2 and status not in ('pending', 'expired')
              order by slot_date, slot_min`,
@@ -2033,7 +2040,7 @@ export default {
           );
           const planity = await q(
             `select id, barber, service, price, slot_date, start_min as slot_min, end_min,
-                    name, phone, email, status, created_at, source, prepaid
+                    name, phone, email, status, created_at, source, prepaid, cashed_at
              from planity_bookings where slot_date between $1 and $2`,
             [from, to]
           );
@@ -2619,6 +2626,19 @@ export default {
               "update planity_bookings set prepaid = $2 where id = $1 returning id",
               [String(body.id || ""), v > 0 ? v : null]
             );
+            if (!(r.rows || []).length) return json({ error: "Rendez-vous introuvable." }, 404);
+            return json({ ok: true });
+          }
+
+          // Encaisser done in the counter app (website, Planity or direct).
+          // undo: true clears it, for a sale that was deleted afterwards.
+          if (body.op === "cashed") {
+            const id = String(body.id || "");
+            const v = body.undo ? null : new Date().toISOString();
+            let r = await q("update bookings set cashed_at = $2 where id = $1 returning id", [id, v]);
+            if (!(r.rows || []).length) {
+              r = await q("update planity_bookings set cashed_at = $2 where id = $1 returning id", [id, v]);
+            }
             if (!(r.rows || []).length) return json({ error: "Rendez-vous introuvable." }, 404);
             return json({ ok: true });
           }

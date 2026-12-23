@@ -1156,3 +1156,6 @@ header h1 {
 .rdv-price.paid-set s { font-size: 13px; font-weight: 600; color: #8f877b; text-decoration-thickness: 2px; }
 .rdv-left { font-size: 16px; font-weight: 800; color: #fbbf24; white-space: nowrap; }
 .rdv-left.ok { color: #34d399; font-size: 14px; }
+.rdv-cashed { align-self: center; padding: 8px 12px; border-radius: 12px; font-size: 14px; font-weight: 800;
+  color: #34d399; background: rgba(52, 211, 153, 0.12); border: 1px solid rgba(52, 211, 153, 0.4); white-space: nowrap; }
+.rdv-card:has(.rdv-cashed) { opacity: 0.75; }

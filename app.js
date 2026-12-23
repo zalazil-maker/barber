@@ -1524,6 +1524,16 @@ function renderPlanityPrices() {
   return html;
 }
 
+// Tells the worker this booking was paid at the counter. If it fails (no
+// network), the sale is still saved; the card just keeps its Encaisser button.
+function markCashed(id) {
+  if (!id) return;
+  const t = state.rdvTab;
+  const b = (t.bookings || []).find((x) => x.id === id);
+  if (b) b.cashed_at = new Date().toISOString();
+  rdvAdmin({ op: "cashed", id }).catch(() => { if (b) b.cashed_at = null; });
+}
+
 async function rdvAdmin(payload) {
   const res = await fetch(`${WORKER_URL}/api/admin`, {
     method: "POST",
@@ -1859,9 +1869,11 @@ function renderRDV() {
               : ""}
           </div>
           <div class="rdv-actions">
-            <button class="rdv-btn primary" data-action="rdv-encaisser"
+            ${b.cashed_at
+              ? `<span class="rdv-cashed">✓ Encaissé</span>`
+              : `<button class="rdv-btn primary" data-action="rdv-encaisser" data-id="${esc(b.id)}"
               data-barber="${esc(b.barber)}" data-price="${hasPrice ? esc(b.price) : ""}"
-              data-prepaid="${pre || ""}" data-name="${esc(b.name)}">Encaisser</button>
+              data-prepaid="${pre || ""}" data-name="${esc(b.name)}">Encaisser</button>`}
             ${!isPlanity && (b.payment_status === "card" || b.payment_status === "charge_failed") && rdvStarted(b)
               ? `<button class="rdv-btn danger" data-action="rdv-noshow" data-id="${esc(b.id)}" data-fee="${noShowFee(b).toFixed(2)}" data-name="${esc(b.name)}">Absent</button>`
               : ""}
@@ -3337,6 +3349,7 @@ function handleAction(action, data) {
       // Website prices are already the discounted RDV rate, so the register's
       // own −10% RDV toggle stays off here to avoid discounting twice.
       state.rdvPay = {
+        id: data.id,
         barber: data.barber,
         price: data.price === "" || data.price == null ? "" : data.price,
         prepaid: Number(data.prepaid) || 0,
@@ -3353,6 +3366,21 @@ function handleAction(action, data) {
     case "rdv-who": {
       const r = state.rdvPay;
       if (!r) return;
+      const pre = Number(r.prepaid) || 0;
+      const price = r.price === "" ? NaN : Number(r.price);
+      // Already fully paid online: nothing to ask, just who did it.
+      if (pre > 0 && (!Number.isFinite(price) || Math.round(price) - pre < 1)) {
+        const amt = Math.round(Number.isFinite(price) ? price : pre);
+        localInsert({ id: newId(), type: "entry", barber: data.barber, amount: amt, method: "LIGNE", ts: Date.now(), coupon: false, rdv: false });
+        markCashed(r.id);
+        showToast(`Enregistré : ${data.barber} ${amt}€ · payé en ligne`);
+        state.rdvPay = null;
+        state.view = "home";
+        state.tab = "rdv";
+        render();
+        syncNow();
+        break;
+      }
       state.selectedBarber = data.barber;
       const amt = r.price === "" ? NaN : Math.round(Number(r.price));
       state.amount = Number.isFinite(amt) ? String(amt) : "";
@@ -3677,6 +3705,7 @@ function handleAction(action, data) {
           rdv: state.rdv,
           ...(pre > 0 ? { prepaid: pre } : {}),
         });
+        if (state.rdvPay) markCashed(state.rdvPay.id);
         const tag = state.coupon ? " (−20%)" : state.rdv ? " (RDV −10%)" : "";
         showToast(
           `Saved: ${state.selectedBarber} ${finalAmt}€ ${data.method}${tag}${
