@@ -2473,8 +2473,13 @@ function renderStats() {
     html += `<div style="text-align:center;color:#64748b;padding:20px">No entries yet</div>`;
   } else {
     for (const e of merged) {
-      const back = isBackdated(e.time, e.createdAt);
-      const backTag = back
+      // Online part of an RDV, recorded when Acompte / Tout payé was tapped:
+      // dated at the appointment, so it isn't a backdated entry.
+      const isOnline = String(e.id).startsWith("pp:") && e.method === "LIGNE";
+      const back = !isOnline && isBackdated(e.time, e.createdAt);
+      const backTag = isOnline
+        ? `<div class="meta online-paid">💳 payé en ligne · RDV</div>`
+        : back
         ? `<div class="meta added-later">added ${formatDay(new Date(e.createdAt).getTime())} ${formatTime(new Date(e.createdAt).getTime())}</div>`
         : "";
       if (e.kind === "expense") {
