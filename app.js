@@ -1581,14 +1581,10 @@ function syncPrepaidEvent(b, v) {
     barber: b.barber,
     amount,
     method: "LIGNE",
-    ts: rdvStartMs(b),
+    ts: Date.now(), // when it was recorded; Encaisser moves it again
     coupon: false,
     rdv: false,
   });
-}
-function rdvStartMs(b) {
-  const [y, m, d] = String(b.slot_date).slice(0, 10).split("-").map(Number);
-  return new Date(y, m - 1, d, 0, Number(b.slot_min) || 0).getTime();
 }
 
 // A sale made from an RDV card carries the booking id ("rdv:<id>:<n>"),
@@ -3613,7 +3609,6 @@ function handleAction(action, data) {
           prepaid: null,
           coupon: false,
           rdv: false,
-          ts: rdvStartMs(b),
           ...(BARBERS.includes(b.barber) ? { barber: b.barber } : {}),
         });
       }
