@@ -4081,9 +4081,16 @@ for (const type of ["input", "change"]) {
 }
 setInterval(() => {
   if (document.hidden) return;
-  if (state.tab === "register") return;
+  // On Register, only sync when something is waiting to be sent or the
+  // last try failed, so "Offline – will retry" really does retry.
+  if (state.tab === "register" && !state.pending.length && state.sync !== "offline") return;
   syncNow();
 }, 60000);
+// While offline, try again sooner (every 15 s) so it recovers quickly.
+setInterval(() => {
+  if (document.hidden || state.sync !== "offline") return;
+  syncNow();
+}, 15000);
 window.addEventListener("online", syncNow);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) syncNow();
