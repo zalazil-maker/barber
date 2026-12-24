@@ -2766,6 +2766,11 @@ export default {
             sets.push("rdv=$" + i++);
             vals.push(p.rdv === true);
           }
+          // Encaisser on an RDV moves its sale to the time it was paid.
+          if (p.ts !== undefined && Number.isFinite(Number(p.ts)) && Number(p.ts) > 1.6e12 && Number(p.ts) < 4.1e12) {
+            sets.push("ts=$" + i++);
+            vals.push(Math.round(Number(p.ts)));
+          }
           if (typeof p.barber === "string" && p.barber.trim()) {
             sets.push("barber=$" + i++);
             vals.push(p.barber.trim().slice(0, 40));

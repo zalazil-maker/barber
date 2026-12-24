@@ -1560,17 +1560,20 @@ function syncPrepaidEvent(b, v) {
     return;
   }
   if (!BARBERS.includes(b.barber)) return; // unknown barber: recorded at Encaisser
-  const [y, m, d] = String(b.slot_date).slice(0, 10).split("-").map(Number);
   localInsert({
     id: "pp:" + b.id + ":" + Date.now().toString(36),
     type: "entry",
     barber: b.barber,
     amount,
     method: "LIGNE",
-    ts: new Date(y, m - 1, d, 0, Number(b.slot_min) || 0).getTime(),
+    ts: rdvStartMs(b),
     coupon: false,
     rdv: false,
   });
+}
+function rdvStartMs(b) {
+  const [y, m, d] = String(b.slot_date).slice(0, 10).split("-").map(Number);
+  return new Date(y, m - 1, d, 0, Number(b.slot_min) || 0).getTime();
 }
 
 // A sale made from an RDV card carries the booking id ("rdv:<id>:<n>"),
@@ -1971,7 +1974,7 @@ function renderRDV() {
           </div>
           <div class="rdv-actions">
             ${b.cashed_at
-              ? `<button class="rdv-cashed" data-action="rdv-uncash" data-id="${esc(b.id)}" title="Annuler l'encaissement">✓ Encaissé<span>annuler</span></button>`
+              ? `<button class="rdv-cashed" data-action="rdv-uncash" data-id="${esc(b.id)}" title="Annuler l'encaissement">✓ Encaissé${b.cashed_at ? " " + formatTime(new Date(b.cashed_at).getTime()) : ""}<span>annuler</span></button>`
               : `<button class="rdv-btn primary" data-action="rdv-encaisser" data-id="${esc(b.id)}"
               data-barber="${esc(b.barber)}" data-price="${hasPrice ? esc(b.price) : ""}"
               data-prepaid="${pre || ""}" data-name="${esc(b.name)}">Encaisser</button>`}
@@ -3480,7 +3483,7 @@ function handleAction(action, data) {
       if (pre > 0 && (!Number.isFinite(price) || Math.round(price) - pre < 1)) {
         const amt = Math.round(Number.isFinite(price) ? price : pre);
         const ev = prepaidEvent(r.id);
-        if (ev) localUpdate(ev.id, { amount: amt, method: "LIGNE", barber: data.barber, prepaid: null });
+        if (ev) localUpdate(ev.id, { amount: amt, method: "LIGNE", barber: data.barber, prepaid: null, ts: Date.now() });
         else localInsert({ id: rdvSaleId(r.id), type: "entry", barber: data.barber, amount: amt, method: "LIGNE", ts: Date.now(), coupon: false, rdv: false });
         markCashed(r.id);
         showToast(`Enregistré : ${data.barber} ${amt}€ · payé en ligne`);
@@ -3595,6 +3598,7 @@ function handleAction(action, data) {
           prepaid: null,
           coupon: false,
           rdv: false,
+          ts: rdvStartMs(b),
           ...(BARBERS.includes(b.barber) ? { barber: b.barber } : {}),
         });
       }
@@ -3902,6 +3906,7 @@ function handleAction(action, data) {
         const pre = state.rdvPay && data.method !== "LIGNE" ? Math.min(Number(state.rdvPay.prepaid) || 0, finalAmt) : 0;
         const ppEv = state.rdvPay ? prepaidEvent(state.rdvPay.id) : null;
         if (ppEv) localUpdate(ppEv.id, {
+          ts,
           barber: state.selectedBarber,
           amount: finalAmt,
           method: data.method,
