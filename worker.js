@@ -2738,7 +2738,7 @@ export default {
               r.id,
               r.type,
               r.barber ?? null,
-              r.amount ?? null,
+              r.amount == null ? null : Math.round(Number(r.amount)), // whole euros
               r.method ?? null,
               r.ts,
               r.coupon === true,
@@ -2752,7 +2752,7 @@ export default {
         if (body.op === "update") {
           const p = body.patch || {};
           const sets = ["amount=$1"];
-          const vals = [p.amount];
+          const vals = [p.amount == null ? p.amount : Math.round(Number(p.amount))];
           let i = 2;
           if (p.method !== undefined) {
             sets.push("method=$" + i++);

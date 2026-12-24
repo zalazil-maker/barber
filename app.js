@@ -235,7 +235,18 @@ function paidPart(e, m) {
   return e.method === m ? e.amount - pre : 0;
 }
 
+// The database keeps sale amounts in whole euros: an amount with cents
+// (an 11.50 € acompte) is refused, and that one sale would then block every
+// sale after it in the queue. Round before anything is queued.
+function wholeAmount(obj) {
+  if (obj && obj.amount != null && obj.amount !== "" && Number.isFinite(Number(obj.amount))) {
+    obj.amount = Math.round(Number(obj.amount));
+  }
+  return obj;
+}
+
 function localInsert(row) {
+  wholeAmount(row);
   state.events.push(row);
   saveCache();
   state.pending.push({ op: "insert", row });
@@ -243,6 +254,7 @@ function localInsert(row) {
   rebuildData();
 }
 function localUpdate(id, patch) {
+  wholeAmount(patch);
   const ev = state.events.find((e) => e.id === id);
   if (ev) Object.assign(ev, patch);
   saveCache();
@@ -272,6 +284,9 @@ async function postWorker(payload) {
 async function flushPending() {
   while (state.pending.length) {
     const job = state.pending[0];
+    // Sales queued by an older version may still carry cents: round them.
+    wholeAmount(job.row);
+    wholeAmount(job.patch);
     try {
       if (job.op === "insert") {
         await postWorker({ op: "insert", row: job.row });
@@ -1554,7 +1569,7 @@ function syncPrepaidEvent(b, v) {
     return;
   }
   const price = Number(b.price);
-  const amount = price > 0 && Math.round(price) - v < 1 ? Math.round(price) : Math.round(v * 100) / 100;
+  const amount = price > 0 && Math.round(price) - v < 1 ? Math.round(price) : Math.round(v);
   if (ev) {
     localUpdate(ev.id, { amount, method: "LIGNE", prepaid: null });
     return;
@@ -3593,7 +3608,7 @@ function handleAction(action, data) {
         // for the booked barber.
         const price = Number(b.price);
         localUpdate(pp.id, {
-          amount: price > 0 && Math.round(price) - pre < 1 ? Math.round(price) : Math.round(pre * 100) / 100,
+          amount: price > 0 && Math.round(price) - pre < 1 ? Math.round(price) : Math.round(pre),
           method: "LIGNE",
           prepaid: null,
           coupon: false,
