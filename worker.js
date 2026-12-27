@@ -130,7 +130,7 @@ let eventsColumnsReady = false;
 // The schema setup (~35 statements) only needs to run once per Worker
 // isolate, not on every request. A fresh deploy starts fresh isolates, so new
 // defaults added to the constants above still land on the next deploy.
-const SCHEMA_VERSION = "2026-12-23c";
+const SCHEMA_VERSION = "2026-12-27a";
 let schemaPromise = null;
 
 // Small in-memory cache, per isolate. Cleared on every write that could change
@@ -173,6 +173,95 @@ const DEFAULT_API_ORIGIN = "https://barbershop.ezalazil.workers.dev";
 // emails anyone twice.
 const CAMPAIGN_BATCH = 50;
 const EMAIL_RE = /^[^@\s]+@[^@\s.]+\.[^@\s]+$/;
+
+// ── Welcome offer & reminder emails ─────────────────────────────────────────
+// A visitor leaves their email in the website popup and gets WELCOME_PCT off
+// their first booking plus a free face skincare. "First" means the address has
+// no confirmed booking here, on the website or through Planity. The discount
+// is applied here at booking time, matched on the email, so there is no code
+// to type or to leak. The skincare shows on the RDV card through the note.
+const WELCOME_PCT = 15;
+const WELCOME_NOTE = `Offre bienvenue : −${WELCOME_PCT} % + soin visage offert`;
+const SUBSCRIBE_PER_HOUR = 40; // each signup sends one email: caps popup abuse
+// Come-back reminder, COMEBACK_DAYS after a website appointment unless the
+// customer has booked again. Older appointments (over COMEBACK_MAX_DAYS) are
+// skipped, so the first deploy doesn't email the whole history at once.
+const COMEBACK_DAYS = 28;
+const COMEBACK_MAX_DAYS = 35;
+// Unfinished booking: one reminder ABANDON_AFTER_MIN after someone left the
+// card step, only if they haven't booked since and the slot is still ahead.
+const ABANDON_AFTER_MIN = 40;
+const REMINDERS_PER_RUN = 5; // per kind and cron run: stays far under 50 subrequests
+
+// Same rounding as the website, so both show the same price.
+function welcomePrice(price) {
+  return Math.round(Number(price) * (100 - WELCOME_PCT)) / 100;
+}
+
+function welcomeLines(site, unsub) {
+  return [
+    `Bonjour,`,
+    ``,
+    `Bienvenue chez Luxury Barber, le barbershop du 11 rue Dumeril à Amiens :`,
+    `coupes, dégradés, tailles de barbe et soins du visage.`,
+    ``,
+    `Votre cadeau de bienvenue :`,
+    `  • −${WELCOME_PCT} % sur votre première réservation en ligne`,
+    `  • un soin visage offert pendant cette visite`,
+    ``,
+    `Pour en profiter, réservez sur notre site avec cette adresse email :`,
+    `la réduction s'applique automatiquement, sans code.`,
+    ``,
+    `Réserver : ${site}/#reserver`,
+    ``,
+    `À très vite,`,
+    `L'équipe Luxury Barber`,
+    ``,
+    `—`,
+    `Vous recevez cet email car vous vous êtes inscrit sur luxurybarber80.fr.`,
+    `Ne plus recevoir nos emails : ${unsub}`,
+  ];
+}
+
+function comebackLines(firstName, barber, site, unsub) {
+  return [
+    firstName ? `Bonjour ${firstName},` : `Bonjour,`,
+    ``,
+    `Cela fait 4 semaines depuis votre dernier passage chez Luxury Barber${barber ? ` avec ${barber}` : ""}.`,
+    `C'est le bon moment pour rafraîchir le dégradé et la barbe avant que ça se voie.`,
+    ``,
+    `Réservez votre prochain créneau en 30 secondes :`,
+    `${site}/#reserver`,
+    ``,
+    `À bientôt,`,
+    `L'équipe Luxury Barber — 11 rue Dumeril, Amiens`,
+    ``,
+    `—`,
+    `Vous recevez cet email car vous avez réservé chez Luxury Barber.`,
+    `Ne plus recevoir nos emails : ${unsub}`,
+  ];
+}
+
+function abandonLines(firstName, label, when, site, unsub) {
+  return [
+    firstName ? `Bonjour ${firstName},` : `Bonjour,`,
+    ``,
+    `Vous avez commencé une réservation chez Luxury Barber sans la terminer :`,
+    `  ${label}${when ? ` — ${when}` : ""}`,
+    ``,
+    `Ce rendez-vous n'est pas confirmé. Si vous le souhaitez toujours,`,
+    `reprenez la réservation ici (le créneau peut avoir été pris entre-temps) :`,
+    `${site}/#reserver`,
+    ``,
+    `Aucun débit n'est fait en ligne : la carte sert seulement de garantie,`,
+    `tout se règle au salon.`,
+    ``,
+    `L'équipe Luxury Barber — 11 rue Dumeril, Amiens`,
+    ``,
+    `—`,
+    `Ne plus recevoir nos emails : ${unsub}`,
+  ];
+}
 
 async function sha256Hex(s) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
@@ -1045,6 +1134,20 @@ export default {
            add column if not exists edited_at timestamptz`
       );
       await q("alter table bookings add column if not exists cashed_at timestamptz");
+      // Email funnel (see "Welcome offer" at the top): website signups, the
+      // welcome discount on a first booking, and the two reminder emails.
+      await q(
+        `create table if not exists subscribers (
+           email text primary key,
+           created_at timestamptz not null default now()
+         )`
+      );
+      await q(
+        `alter table bookings
+           add column if not exists welcome_offer boolean not null default false,
+           add column if not exists comeback_sent_at timestamptz,
+           add column if not exists abandon_sent_at timestamptz`
+      );
       const pp = await q("select count(*)::int as n from planity_prices");
       if (!Number((pp.rows || [{}])[0]?.n || 0)) {
         await insertRows(
@@ -1306,6 +1409,21 @@ export default {
       return (r.rows || [])[0] || null;
     }
 
+    // Welcome offer: signed up through the popup and never had a confirmed
+    // booking, here or on Planity (see WELCOME_PCT at the top).
+    async function welcomeEligible(email) {
+      const e = String(email || "").trim().toLowerCase();
+      if (!EMAIL_RE.test(e)) return false;
+      const r = await q(
+        `select exists (select 1 from subscribers where email = $1)
+            and not exists (select 1 from bookings where lower(email) = $1 and status = 'confirmed')
+            and not exists (select 1 from planity_bookings where lower(email) = $1 and status = 'confirmed')
+            as ok`,
+        [e]
+      );
+      return !!((r.rows || [])[0] || {}).ok;
+    }
+
     // What the website needs to show the "manage my booking" screen.
     async function bookingInfo(row) {
       const cfg = await loadConfig();
@@ -1517,6 +1635,51 @@ export default {
           return json({ ok: true, sent: (subs.rows || []).length - dead.length });
         }
 
+        // Website popup: email in, welcome email out (see WELCOME_PCT).
+        if (path === "/api/subscribe") {
+          if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
+          let body = {};
+          try { body = await request.json(); } catch (e) {}
+          if (body.website) return json({ ok: true, eligible: false }); // honeypot field, bots fill it
+          const email = cleanText(body.email, 120).toLowerCase();
+          if (!EMAIL_RE.test(email)) return json({ error: "Email invalide." }, 400);
+          if (body.consent !== true) {
+            return json({ error: "Merci d'accepter de recevoir nos offres par email." }, 400);
+          }
+          await ensureSchema();
+          const recent = await q(
+            "select count(*)::int as n from subscribers where created_at > now() - interval '1 hour'"
+          );
+          if (Number(((recent.rows || [])[0] || {}).n || 0) >= SUBSCRIBE_PER_HOUR) {
+            return json({ error: "Trop de demandes pour le moment. Réessayez un peu plus tard." }, 429);
+          }
+          const ins = await q(
+            "insert into subscribers (email) values ($1) on conflict (email) do nothing returning email",
+            [email]
+          );
+          const isNew = (ins.rows || []).length > 0;
+          // Signing up is an explicit yes, so an earlier unsubscribe no longer applies.
+          if (isNew) await q("delete from marketing_optout where email = $1", [email]);
+          const eligible = await welcomeEligible(email);
+          if (isNew && eligible) {
+            const unsub = await unsubUrl(env, url.origin, email);
+            await sendMail(
+              env,
+              email,
+              `Bienvenue chez Luxury Barber — −${WELCOME_PCT} % + soin visage offert 🎁`,
+              welcomeLines(SITE, unsub),
+              { "List-Unsubscribe": `<${unsub}>` }
+            );
+          }
+          return json({ ok: true, eligible, already: !isNew });
+        }
+
+        // Booking form: does this email get the welcome offer? Only the yes/no.
+        if (path === "/api/welcome") {
+          await ensureSchema();
+          return json({ eligible: await welcomeEligible(url.searchParams.get("email")), pct: WELCOME_PCT });
+        }
+
         if (path === "/api/book") {
           if (request.method !== "POST") return json({ error: "Method not allowed" }, 405);
           const body = await request.json();
@@ -1561,6 +1724,11 @@ export default {
           }
 
           const svc = cfg.services[v.service];
+          // Welcome offer: lower price, and the note tells the barber about
+          // the free skincare (it shows on the RDV card and in the shop email).
+          const welcome = await welcomeEligible(v.email);
+          const price = welcome ? welcomePrice(svc.price) : svc.price;
+          const note = welcome ? [WELCOME_NOTE, v.note].filter(Boolean).join(" · ").slice(0, 400) : v.note;
           const needsCard = stripeOn;
           // For "peu importe", try each barber in turn; the unique index
           // decides the winner if someone books the same slot concurrently.
@@ -1578,27 +1746,29 @@ export default {
               `insert into bookings
                  (id, barber, service, price, slot_date, slot_min, duration_min,
                   name, phone, email, note, cancel_token,
-                  status, payment_status, hold_until)
+                  status, payment_status, hold_until, welcome_offer)
                values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
-                       case when $13::text = 'pending' then now() + $15::int * interval '1 minute' end)
+                       case when $13::text = 'pending' then now() + $15::int * interval '1 minute' end,
+                       $16)
                on conflict do nothing
                returning *`,
               [
                 id,
                 barber,
                 v.service,
-                svc.price,
+                price,
                 v.date,
                 v.slot,
                 svc.duration,
                 v.name,
                 v.phone,
                 v.email || null,
-                v.note || null,
+                note || null,
                 cancelToken,
                 needsCard ? "pending" : "confirmed",
                 needsCard ? "pending" : "none",
                 CARD_HOLD_MIN,
+                welcome,
               ]
             );
 
@@ -1613,7 +1783,8 @@ export default {
                 cancelToken,
                 barber,
                 service: svc.label,
-                price: svc.price,
+                price,
+                welcome,
                 date: v.date,
                 time: hhmm(v.slot),
               });
@@ -1637,7 +1808,7 @@ export default {
             });
             if (!customer.ok || !customer.data.id) return fail();
             const back = `${SITE}/?rdv=${encodeURIComponent(id)}&token=${encodeURIComponent(cancelToken)}`;
-            const fee = eurosFromCents(noShowFeeCents(svc.price));
+            const fee = eurosFromCents(noShowFeeCents(price));
             const session = await stripeApi(env, "POST", "/checkout/sessions", {
               mode: "setup",
               currency: "eur",
@@ -2400,7 +2571,7 @@ export default {
                 message,
                 ``,
                 `—`,
-                `Vous recevez cet email car vous avez réservé chez Luxury Barber.`,
+                `Vous recevez cet email car vous avez réservé chez Luxury Barber ou vous êtes inscrit sur notre site.`,
                 `Ne plus recevoir nos actualités : ${unsub}`,
               ].join("\n"),
               headers: {
@@ -2416,7 +2587,8 @@ export default {
                  select lower(email) as e from bookings
                  where email is not null and status = 'confirmed'
                    and lower(email) ~ $2
-                 group by lower(email)
+                 union
+                 select email from subscribers where email ~ $2
                ), o as (
                  select r.e,
                         exists (select 1 from marketing_optout m where m.email = r.e) as out,
@@ -2471,16 +2643,21 @@ export default {
 
           if (body.op === "send") {
             const batch = await q(
-              `select lower(b.email) as email,
-                      (array_agg(b.name order by b.created_at desc))[1] as name
-               from bookings b
-               where b.email is not null and b.status = 'confirmed'
-                 and lower(b.email) ~ $3
-                 and not exists (select 1 from marketing_optout m where m.email = lower(b.email))
+              `with r as (
+                 select lower(b.email) as email, b.name, b.created_at
+                 from bookings b
+                 where b.email is not null and b.status = 'confirmed' and lower(b.email) ~ $3
+                 union all
+                 select s.email, null, s.created_at from subscribers s where s.email ~ $3
+               )
+               select r.email,
+                      (array_agg(r.name order by r.name is null, r.created_at desc))[1] as name
+               from r
+               where not exists (select 1 from marketing_optout m where m.email = r.email)
                  and not exists (select 1 from campaign_sends c
-                                 where c.campaign = $1 and c.email = lower(b.email))
-               group by lower(b.email)
-               order by min(b.created_at)
+                                 where c.campaign = $1 and c.email = r.email)
+               group by r.email
+               order by min(r.created_at)
                limit $2`,
               [campaign, CAMPAIGN_BATCH, emailPg]
             );
@@ -2873,6 +3050,99 @@ export default {
             `Vous recevez cet email car vous avez réservé chez Luxury Barber.`,
             `Ne plus recevoir nos actualités : ${unsub}`,
           ]),
+          { "List-Unsubscribe": `<${unsub}>` }
+        );
+      }
+
+      // A busy promo run already used most of the subrequest budget.
+      if ((due.rows || []).length > 10) return;
+      const site = env.SITE_URL || "https://luxurybarber80.fr";
+      const firstName = (n) => String(n || "").trim().split(/\s+/)[0] || "";
+
+      // Unfinished bookings: left the card step and haven't booked since.
+      // One reminder per address per week, only while the slot is still ahead.
+      const left = await q(
+        `select b.id, b.name, b.email, b.slot_date, b.slot_min, coalesce(s.label, b.service) as label
+         from bookings b
+         left join services s on s.id = b.service
+         where b.status in ('expired', 'cancelled') and b.payment_status = 'pending'
+           and b.email is not null and b.abandon_sent_at is null
+           and b.created_at between now() - interval '1 day'
+                                and now() - $1::int * interval '1 minute'
+           and ((b.slot_date + (b.slot_min || ' minutes')::interval)
+                 at time zone 'Europe/Paris') > now() + interval '1 hour'
+           and not exists (select 1 from marketing_optout m where m.email = lower(b.email))
+           and not exists (select 1 from bookings o
+                           where lower(o.email) = lower(b.email) and o.created_at > b.created_at
+                             and o.status in ('confirmed', 'pending'))
+           and not exists (select 1 from bookings o
+                           where lower(o.email) = lower(b.email)
+                             and o.abandon_sent_at > now() - interval '7 days')
+         order by b.created_at
+         limit $2`,
+        [ABANDON_AFTER_MIN, REMINDERS_PER_RUN]
+      );
+      const seen = new Set();
+      for (const row of left.rows || []) {
+        const to = String(row.email).toLowerCase();
+        if (seen.has(to)) continue;
+        seen.add(to);
+        const claimed = await q(
+          "update bookings set abandon_sent_at = now() where id = $1 and abandon_sent_at is null",
+          [row.id]
+        );
+        if (Number(claimed.rowCount || 0) === 0) continue;
+        const unsub = await unsubUrl(env, api, to);
+        const when = `le ${String(row.slot_date).slice(0, 10)} à ${hhmm(Number(row.slot_min)).replace(":", "h")}`;
+        await sendMail(
+          env,
+          to,
+          "Votre rendez-vous n'est pas encore confirmé",
+          abandonLines(firstName(row.name), row.label, when, site, unsub),
+          { "List-Unsubscribe": `<${unsub}>` }
+        );
+      }
+
+      // Come-back reminder, COMEBACK_DAYS after a website appointment, sent
+      // during the day only, and skipped if they already booked again (here
+      // or on Planity) or got one in the last 25 days.
+      if (t < 10 * 60 || t > 19 * 60) return;
+      const back = await q(
+        `select b.id, b.name, b.email, b.barber
+         from bookings b
+         where b.status = 'confirmed' and b.email is not null and b.comeback_sent_at is null
+           and b.payment_status not in ('charged', 'charge_failed')
+           and b.slot_date between $1::date - $3::int and $1::date - $2::int
+           and not exists (select 1 from marketing_optout m where m.email = lower(b.email))
+           and not exists (select 1 from bookings o
+                           where lower(o.email) = lower(b.email) and o.slot_date > b.slot_date
+                             and o.status in ('confirmed', 'pending'))
+           and not exists (select 1 from planity_bookings p
+                           where lower(p.email) = lower(b.email) and p.slot_date > b.slot_date
+                             and p.status = 'confirmed')
+           and not exists (select 1 from bookings o
+                           where lower(o.email) = lower(b.email)
+                             and o.comeback_sent_at > now() - interval '25 days')
+         order by b.slot_date
+         limit $4`,
+        [shopNow().date, COMEBACK_DAYS, COMEBACK_MAX_DAYS, REMINDERS_PER_RUN]
+      );
+      seen.clear();
+      for (const row of back.rows || []) {
+        const to = String(row.email).toLowerCase();
+        if (seen.has(to)) continue;
+        seen.add(to);
+        const claimed = await q(
+          "update bookings set comeback_sent_at = now() where id = $1 and comeback_sent_at is null",
+          [row.id]
+        );
+        if (Number(claimed.rowCount || 0) === 0) continue;
+        const unsub = await unsubUrl(env, api, to);
+        await sendMail(
+          env,
+          to,
+          "C'est l'heure de votre coupe ✂️",
+          comebackLines(firstName(row.name), row.barber, site, unsub),
           { "List-Unsubscribe": `<${unsub}>` }
         );
       }
