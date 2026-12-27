@@ -180,7 +180,7 @@ const EMAIL_RE = /^[^@\s]+@[^@\s.]+\.[^@\s]+$/;
 // no confirmed booking here, on the website or through Planity. The discount
 // is applied here at booking time, matched on the email, so there is no code
 // to type or to leak. The skincare shows on the RDV card through the note.
-const WELCOME_PCT = 15;
+const WELCOME_PCT = 10;
 const WELCOME_NOTE = `Offre bienvenue : −${WELCOME_PCT} % + soin visage offert`;
 const SUBSCRIBE_PER_HOUR = 40; // each signup sends one email: caps popup abuse
 // Come-back reminder, COMEBACK_DAYS after a website appointment unless the
