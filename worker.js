@@ -1411,15 +1411,27 @@ export default {
 
     // Welcome offer: signed up through the popup and never had a confirmed
     // booking, here or on Planity (see WELCOME_PCT at the top).
-    async function welcomeEligible(email) {
+    // One welcome offer per person: the email must be signed up, and
+    // neither that email nor (when given) that phone number may have a
+    // kept booking already, here or on Planity. (A booking left at the card
+    // step doesn't count; /api/book drops it when they book again.)
+    async function welcomeEligible(email, phone) {
       const e = String(email || "").trim().toLowerCase();
       if (!EMAIL_RE.test(e)) return false;
+      const digits = String(phone || "").replace(/\D/g, "");
+      const tel = digits.length >= 9 ? digits.slice(-9) : "";
       const r = await q(
         `select exists (select 1 from subscribers where email = $1)
-            and not exists (select 1 from bookings where lower(email) = $1 and status = 'confirmed')
-            and not exists (select 1 from planity_bookings where lower(email) = $1 and status = 'confirmed')
+            and not exists (select 1 from bookings
+                             where (lower(email) = $1
+                                    or ($2 <> '' and right(regexp_replace(coalesce(phone, ''), '\\D', '', 'g'), 9) = $2))
+                               and status = 'confirmed')
+            and not exists (select 1 from planity_bookings
+                             where (lower(email) = $1
+                                    or ($2 <> '' and right(regexp_replace(coalesce(phone, ''), '\\D', '', 'g'), 9) = $2))
+                               and status = 'confirmed')
             as ok`,
-        [e]
+        [e, tel]
       );
       return !!((r.rows || [])[0] || {}).ok;
     }
@@ -1677,7 +1689,10 @@ export default {
         // Booking form: does this email get the welcome offer? Only the yes/no.
         if (path === "/api/welcome") {
           await ensureSchema();
-          return json({ eligible: await welcomeEligible(url.searchParams.get("email")), pct: WELCOME_PCT });
+          return json({
+            eligible: await welcomeEligible(url.searchParams.get("email"), url.searchParams.get("phone")),
+            pct: WELCOME_PCT,
+          });
         }
 
         if (path === "/api/book") {
@@ -1726,7 +1741,15 @@ export default {
           const svc = cfg.services[v.service];
           // Welcome offer: lower price, and the note tells the barber about
           // the free skincare (it shows on the RDV card and in the shop email).
-          const welcome = await welcomeEligible(v.email);
+          // Same person starting over: drop their unfinished welcome booking
+          // first, so only one discounted booking can be in progress.
+          await q(
+            `update bookings set status = 'expired'
+             where status = 'pending' and welcome_offer
+               and (lower(email) = lower($1) or right(regexp_replace(coalesce(phone, ''), '\\D', '', 'g'), 9) = $2)`,
+            [v.email || "", String(v.phone || "").replace(/\D/g, "").slice(-9) || "-"]
+          );
+          const welcome = await welcomeEligible(v.email, v.phone);
           const price = welcome ? welcomePrice(svc.price) : svc.price;
           const note = welcome ? [WELCOME_NOTE, v.note].filter(Boolean).join(" · ").slice(0, 400) : v.note;
           const needsCard = stripeOn;
